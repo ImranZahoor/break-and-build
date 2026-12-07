@@ -24,3 +24,10 @@ class PostPublic(BaseModel):
     id: int
     body: str
     image_url: str | None
+
+
+class FeedPost(BaseModel):
+    id: int
+    author_id: int
+    body: str
+    image_url: str | None
