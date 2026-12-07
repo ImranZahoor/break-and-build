@@ -18,3 +18,9 @@ class UserPublic(BaseModel):
 
     id: int
     username: str
+
+
+class PostPublic(BaseModel):
+    id: int
+    body: str
+    image_url: str | None

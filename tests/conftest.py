@@ -8,7 +8,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from echo.config import get_settings
+from echo.config import Settings, get_settings
 from echo.db import Base, get_session
 from echo.main import create_app
 
@@ -57,15 +57,39 @@ async def db_session() -> AsyncIterator[AsyncSession]:
 
 
 @pytest_asyncio.fixture
-async def client(db_session: AsyncSession) -> AsyncIterator[AsyncClient]:
-    """An httpx.AsyncClient bound to the app via ASGI transport, with get_session overridden."""
+async def client(db_session: AsyncSession, tmp_path) -> AsyncIterator[AsyncClient]:
+    """An httpx.AsyncClient bound to the app via ASGI transport.
+
+    Overrides `get_session` (per-test db session) and `get_settings` (so
+    `media_dir` points at a per-test tmp dir -- the suite must never write
+    into the repo's real media directory).
+    """
     app = create_app()
 
     async def _get_session_override() -> AsyncIterator[AsyncSession]:
         yield db_session
 
+    def _get_settings_override() -> Settings:
+        return settings.model_copy(update={"media_dir": tmp_path})
+
     app.dependency_overrides[get_session] = _get_session_override
+    app.dependency_overrides[get_settings] = _get_settings_override
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://testserver") as c:
         yield c
+
+
+@pytest_asyncio.fixture
+async def as_user(client: AsyncClient) -> AsyncClient:
+    """`client`, but signed up + logged in as a fresh user (session cookie set)."""
+    username = f"user_{uuid.uuid4().hex[:12]}"
+    password = "secret123"
+
+    r = await client.post("/auth/signup", json={"username": username, "password": password})
+    assert r.status_code == 201
+
+    r = await client.post("/auth/login", json={"username": username, "password": password})
+    assert r.status_code == 200
+
+    return client
