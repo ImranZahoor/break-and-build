@@ -1,3 +1,63 @@
-# break-and-build
+# Echo
 
-Practical system design, built hands-on. See docs/ for the course design and build plan.
+Echo is a small social-feed app — sign up, post text and an image,
+follow people, see a feed, like posts, claim a limited-capacity "Drop"
+— built from scratch and then evolved stage by stage under deliberate
+load, as the running example for a practical system design course. Each
+stage is a working app that gets load-tested until something real
+breaks, the break gets diagnosed with actual metrics, then fixed, with
+the tradeoff named before moving on.
+
+## Quickstart
+
+Prerequisites: [uv](https://docs.astral.sh/uv/), Docker, and Docker
+Compose.
+
+Install dependencies:
+
+```
+uv sync
+```
+
+Bring up the full stack (app, Postgres, Prometheus, Grafana, Locust):
+
+```
+docker compose up -d
+```
+
+The app is at `http://localhost:8000` (`/healthz`, `/metrics`),
+Grafana at `http://localhost:3002`, Prometheus at
+`http://localhost:9090`, and Locust at `http://localhost:8089`.
+
+For running tests or the app outside Docker, copy `.env.example` to
+`.env` (it already points at the Postgres port Docker Compose
+publishes on the host) and run:
+
+```
+uv run pytest -q
+```
+
+## Stage map
+
+- **Stage 01 — monolith** (current): one FastAPI process, one Postgres
+  instance, in-process sessions, local-disk media, a naive
+  check-then-act Drops claim. See
+  [`docs/stages/stage-01-monolith.md`](docs/stages/stage-01-monolith.md)
+  for how to run it and what it deliberately assumes, and
+  [`docs/stages/stage-01-findings.md`](docs/stages/stage-01-findings.md)
+  for the measured numbers from the first load test and the first
+  real capacity wall it hits.
+- **Stage 02 — vertical scaling**: a bigger machine, the database on
+  its own box, and where that stops paying off.
+- **Stage 03 — horizontal scaling**: several copies of Echo behind a
+  load balancer, which forces sessions and media out of the single
+  process.
+- **Later stages — the data tier**: read replicas, caching, queues,
+  and locking the Drops race for real.
+
+Later stages aren't built yet; this README will grow a stage map entry
+as each one lands.
+
+See
+[`docs/2026-12-07-practical-system-design-course-design.md`](docs/2026-12-07-practical-system-design-course-design.md)
+for the full course design.
