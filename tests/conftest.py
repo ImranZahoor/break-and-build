@@ -24,20 +24,33 @@ async def db_session() -> AsyncIterator[AsyncSession]:
     async with engine.begin() as conn:
         await conn.execute(text(f'CREATE SCHEMA "{schema}"'))
 
-    connection = await engine.connect()
-    connection = await connection.execution_options(schema_translate_map={None: schema})
-    await connection.run_sync(Base.metadata.create_all)
-    transaction = await connection.begin()
-
-    session_factory = async_sessionmaker(bind=connection, expire_on_commit=False)
-    session = session_factory()
-
     try:
-        yield session
+        connection = await engine.connect()
+        connection = await connection.execution_options(
+            schema_translate_map={None: schema}
+        )
+        # Begin the transaction BEFORE issuing DDL: running create_all first
+        # would autobegin, and the later explicit begin() would then raise
+        # InvalidRequestError. The session joins this transaction via a
+        # savepoint, so a test's commit() stays contained and teardown's
+        # rollback() reverts everything.
+        transaction = await connection.begin()
+        await connection.run_sync(Base.metadata.create_all)
+
+        session_factory = async_sessionmaker(
+            bind=connection,
+            expire_on_commit=False,
+            join_transaction_mode="create_savepoint",
+        )
+        session = session_factory()
+
+        try:
+            yield session
+        finally:
+            await session.close()
+            await transaction.rollback()
+            await connection.close()
     finally:
-        await session.close()
-        await transaction.rollback()
-        await connection.close()
         async with engine.begin() as conn:
             await conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
         await engine.dispose()
