@@ -11,21 +11,28 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from fastapi.responses import FileResponse
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from echo.config import Settings, get_settings
 from echo.db import get_session
 from echo.media import save_upload
-from echo.models import Post, User
+from echo.models import Like, Post, User
 from echo.schemas import PostPublic
 from echo.sessions import current_user
 
 router = APIRouter()
 
 
-def _post_public(post: Post) -> PostPublic:
+def _post_public(post: Post, like_count: int) -> PostPublic:
     image_url = f"/media/{post.image_path}" if post.image_path else None
-    return PostPublic(id=post.id, body=post.body, image_url=image_url)
+    return PostPublic(id=post.id, body=post.body, image_url=image_url, like_count=like_count)
+
+
+async def _like_count(db: AsyncSession, post_id: int) -> int:
+    stmt = select(func.count()).select_from(Like).where(Like.post_id == post_id)
+    result = await db.execute(stmt)
+    return result.scalar_one()
 
 
 @router.post("/posts", response_model=PostPublic, status_code=status.HTTP_201_CREATED)
@@ -43,7 +50,8 @@ async def create_post(
     await db.commit()
     await db.refresh(post)
 
-    return _post_public(post)
+    # A just-created post can't have any likes yet.
+    return _post_public(post, like_count=0)
 
 
 @router.get("/posts/{post_id}", response_model=PostPublic)
@@ -51,7 +59,7 @@ async def get_post(post_id: int, db: AsyncSession = Depends(get_session)) -> Pos
     post = await db.get(Post, post_id)
     if post is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="post not found")
-    return _post_public(post)
+    return _post_public(post, like_count=await _like_count(db, post_id))
 
 
 @router.get("/media/{file_path:path}")

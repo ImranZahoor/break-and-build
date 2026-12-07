@@ -24,6 +24,7 @@ class PostPublic(BaseModel):
     id: int
     body: str
     image_url: str | None
+    like_count: int
 
 
 class FeedPost(BaseModel):
