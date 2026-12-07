@@ -8,7 +8,7 @@ GET /media/{path} must not escape `media_dir`.
 
 import io
 
-MAX_UPLOAD_BYTES = 5_000_000
+from echo.config import get_settings
 
 
 async def test_create_post_with_image(client, as_user):
@@ -43,7 +43,8 @@ async def test_reject_non_image_upload_415(client, as_user):
 
 
 async def test_reject_oversized_upload_413(client, as_user):
-    oversized = b"0" * (MAX_UPLOAD_BYTES + 1)
+    # Pinned to the real configured limit so this stays correct if it changes.
+    oversized = b"0" * (get_settings().max_upload_bytes + 1)
     files = {"image": ("big.png", io.BytesIO(oversized), "image/png")}
 
     r = await as_user.post("/posts", data={"body": "too big"}, files=files)

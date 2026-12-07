@@ -27,12 +27,20 @@ async def save_upload(file: UploadFile, settings: Settings) -> str:
             detail="file must be an image",
         )
 
-    data = await file.read()
-    if len(data) > settings.max_upload_bytes:
-        raise HTTPException(
-            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-            detail="file too large",
-        )
+    # Read in bounded chunks and abort as soon as the running total exceeds
+    # the limit, so an oversized body is rejected before the whole thing is
+    # buffered -- reading the full upload up front would let a client force
+    # the server to materialize an arbitrarily large payload before the 413.
+    max_bytes = settings.max_upload_bytes
+    chunk_size = 64 * 1024
+    data = bytearray()
+    while chunk := await file.read(chunk_size):
+        data.extend(chunk)
+        if len(data) > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail="file too large",
+            )
 
     media_dir = settings.media_dir
     media_dir.mkdir(parents=True, exist_ok=True)
