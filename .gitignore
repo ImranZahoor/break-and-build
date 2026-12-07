@@ -7,3 +7,4 @@ media/
 *.egg-info/
 dist/
 .DS_Store
+loadtests/results*
