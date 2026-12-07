@@ -43,6 +43,13 @@ async def test_login_unknown_user_returns_401(client):
     assert r.status_code == 401
 
 
+async def test_signup_overlong_username_returns_422(client):
+    r = await client.post(
+        "/auth/signup", json={"username": "a" * 51, "password": "secret123"}
+    )
+    assert r.status_code == 422
+
+
 async def test_me_without_session_returns_401(client):
     r = await client.get("/me")
     assert r.status_code == 401

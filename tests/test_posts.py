@@ -51,6 +51,11 @@ async def test_reject_oversized_upload_413(client, as_user):
     assert r.status_code == 413
 
 
+async def test_create_post_overlong_body_returns_422(client, as_user):
+    r = await as_user.post("/posts", data={"body": "x" * 1001})
+    assert r.status_code == 422
+
+
 async def test_create_post_requires_auth(client):
     r = await client.post("/posts", data={"body": "no auth"})
     assert r.status_code == 401

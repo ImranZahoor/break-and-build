@@ -1,16 +1,16 @@
 """Pydantic request/response schemas."""
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class UserCreate(BaseModel):
-    username: str
-    password: str
+    username: str = Field(min_length=1, max_length=50)
+    password: str = Field(max_length=128)
 
 
 class UserCredentials(BaseModel):
-    username: str
-    password: str
+    username: str = Field(min_length=1, max_length=50)
+    password: str = Field(max_length=128)
 
 
 class UserPublic(BaseModel):
@@ -35,8 +35,8 @@ class FeedPost(BaseModel):
 
 
 class DropCreate(BaseModel):
-    title: str
-    capacity: int
+    title: str = Field(min_length=1, max_length=255)
+    capacity: int = Field(gt=0)
 
 
 class DropPublic(BaseModel):

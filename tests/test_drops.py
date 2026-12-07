@@ -34,6 +34,11 @@ async def test_create_drop_returns_201_with_zero_claimed_count(client, as_user):
     assert body["claimed_count"] == 0
 
 
+async def test_create_drop_zero_capacity_returns_422(client, as_user):
+    r = await as_user.post("/drops", json={"title": "sold out forever", "capacity": 0})
+    assert r.status_code == 422
+
+
 async def test_create_drop_requires_auth(client):
     r = await client.post("/drops", json={"title": "no auth", "capacity": 1})
     assert r.status_code == 401

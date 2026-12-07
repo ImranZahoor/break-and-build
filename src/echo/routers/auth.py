@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from echo.db import get_session
 from echo.models import User
 from echo.schemas import UserCredentials, UserCreate, UserPublic
-from echo.security import hash_password, verify_password
+from echo.security import DUMMY_PASSWORD_HASH, hash_password, verify_password
 from echo.sessions import SESSION_COOKIE_NAME, SessionStore, current_user, get_session_store
 
 router = APIRouter()
@@ -38,7 +38,16 @@ async def login(
     result = await db.execute(select(User).where(User.username == payload.username))
     user = result.scalar_one_or_none()
 
-    if user is None or not verify_password(payload.password, user.password_hash):
+    if user is None:
+        # No such user: still run a verify (against a fixed dummy hash) so
+        # this path costs the same as a wrong-password attempt and doesn't
+        # leak whether the username exists via response timing.
+        verify_password(payload.password, DUMMY_PASSWORD_HASH)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid credentials"
+        )
+
+    if not verify_password(payload.password, user.password_hash):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid credentials"
         )

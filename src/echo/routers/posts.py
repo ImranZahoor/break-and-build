@@ -37,7 +37,7 @@ async def _like_count(db: AsyncSession, post_id: int) -> int:
 
 @router.post("/posts", response_model=PostPublic, status_code=status.HTTP_201_CREATED)
 async def create_post(
-    body: str = Form(...),
+    body: str = Form(..., min_length=1, max_length=1000),
     image: UploadFile | None = File(default=None),
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_session),
