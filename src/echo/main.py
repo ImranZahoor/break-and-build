@@ -2,9 +2,17 @@
 
 from fastapi import FastAPI
 
+from echo.routers import auth
+from echo.sessions import SessionStore
+
 
 def create_app() -> FastAPI:
     app = FastAPI(title="echo")
+
+    # In-process session store, one per app instance (see sessions.py).
+    app.state.session_store = SessionStore()
+
+    app.include_router(auth.router)
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
