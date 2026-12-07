@@ -32,3 +32,17 @@ class FeedPost(BaseModel):
     author_id: int
     body: str
     image_url: str | None
+
+
+class DropCreate(BaseModel):
+    title: str
+    capacity: int
+
+
+class DropPublic(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    title: str
+    capacity: int
+    claimed_count: int
