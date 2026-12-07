@@ -1,9 +1,9 @@
 # Stage 01: the monolith
 
-This is Echo v1 — a single FastAPI process, one Postgres database, no
+This is Echo v1: a single FastAPI process, one Postgres database, no
 caches, no load balancer, no queues. It is the starting point for the
-whole course: a small social-feed app with auth, posts with image
-uploads, follows, a feed, likes, and a limited-capacity "Drops" feature,
+whole course, a small social-feed app with auth, posts with image
+uploads, follows, a feed, likes, and a limited-capacity Drops feature,
 all running in one process so we have something real to break.
 
 ## What's here
@@ -33,7 +33,7 @@ This starts five containers:
 | `grafana`  | dashboard "Echo: requests + saturation" | 3002   |
 | `locust`   | the load-test harness                | 8089      |
 
-Grafana is at `http://localhost:3002` (admin/admin, or just open it —
+Grafana is at `http://localhost:3002` (admin/admin, or just open it, as
 anonymous Admin access is enabled for local use) and the dashboard is
 already provisioned. Prometheus's own UI is at `http://localhost:9090`
 if you want to query metrics directly. Locust's web UI is at
@@ -49,7 +49,7 @@ in, then mixes `POST /posts`, `GET /feed`, and `POST /drops/{id}/claim`
 against a Drop created ahead of time.
 
 For local (non-Docker) development, tests, or running the app directly
-against the Dockerized Postgres, copy `.env.example` to `.env` — it
+against the Dockerized Postgres, copy `.env.example` to `.env`. It
 already points `DATABASE_URL` at `localhost:5442`, the host port the
 `db` service publishes.
 
@@ -73,16 +73,16 @@ replaces on purpose:
   `capacity`, then inserts a claim and increments the counter, with no
   locking in between. Correct for one claimant at a time; under
   concurrent claims it has a lost-update race that can oversell the
-  Drop. This is left in on purpose — it's the teaching payload for the
+  Drop. This is left in on purpose. It's the teaching payload for the
   later module on races and locking (Module 4d), not something to fix
   here.
 
 ## What breaks next
 
 Stage 01 was load-tested with Locust while Prometheus scraped the app
-and Grafana charted it. The measured results — including the exact
-point where a single process stops coping — are written up in
-[`stage-01-findings.md`](./stage-01-findings.md): the short version is
+and Grafana charted it. The measured results, including the exact
+point where a single process stops coping, are written up in
+[`stage-01-findings.md`](./stage-01-findings.md). The short version is
 that the first real wall is the SQLAlchemy connection pool filling up
 under concurrent load, not CPU or memory, and that Argon2 password
 hashing on the single event loop makes auth the worst-hit endpoint
@@ -92,7 +92,7 @@ That's the launch point for the next stages: Module 2 (vertical
 scaling) gives the process more room and moves the database onto its
 own machine, which buys time but not a way out of the single point of
 failure. Module 3 (horizontal scaling) runs several copies of Echo
-behind a load balancer — which is exactly where the two assumptions
+behind a load balancer, which is exactly where the two assumptions
 above (in-process sessions, local-disk media) stop working and have to
 be replaced for real. The naive Drops claim stays racy until Module 4d
 covers locking and transactions directly.

@@ -1,9 +1,10 @@
 # Echo
 
-Echo is a small social-feed app — sign up, post text and an image,
-follow people, see a feed, like posts, claim a limited-capacity "Drop"
-— built from scratch and then evolved stage by stage under deliberate
-load, as the running example for a practical system design course. Each
+Echo is a small social-feed app. You sign up, post text and an image,
+follow people, see a feed, like posts, and claim a limited-capacity
+Drop. It is built from scratch and then evolved stage by stage under
+deliberate load, as the running example for a practical system design
+course. Each
 stage is a working app that gets load-tested until something real
 breaks, the break gets diagnosed with actual metrics, then fixed, with
 the tradeoff named before moving on.
@@ -39,7 +40,7 @@ uv run pytest -q
 
 ## Stage map
 
-- **Stage 01 — monolith** (current): one FastAPI process, one Postgres
+- **Stage 01, monolith** (current): one FastAPI process, one Postgres
   instance, in-process sessions, local-disk media, a naive
   check-then-act Drops claim. See
   [`docs/stages/stage-01-monolith.md`](docs/stages/stage-01-monolith.md)
@@ -47,12 +48,12 @@ uv run pytest -q
   [`docs/stages/stage-01-findings.md`](docs/stages/stage-01-findings.md)
   for the measured numbers from the first load test and the first
   real capacity wall it hits.
-- **Stage 02 — vertical scaling**: a bigger machine, the database on
+- **Stage 02, vertical scaling**: a bigger machine, the database on
   its own box, and where that stops paying off.
-- **Stage 03 — horizontal scaling**: several copies of Echo behind a
+- **Stage 03, horizontal scaling**: several copies of Echo behind a
   load balancer, which forces sessions and media out of the single
   process.
-- **Later stages — the data tier**: read replicas, caching, queues,
+- **Later stages, the data tier**: read replicas, caching, queues,
   and locking the Drops race for real.
 
 Later stages aren't built yet; this README will grow a stage map entry
