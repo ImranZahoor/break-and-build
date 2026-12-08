@@ -40,7 +40,7 @@ uv run pytest -q
 
 ## Stage map
 
-- **Stage 01, monolith** (current): one FastAPI process, one Postgres
+- **Stage 01, monolith**: one FastAPI process, one Postgres
   instance, in-process sessions, local-disk media, a naive
   check-then-act Drops claim. See
   [`docs/stages/stage-01-monolith.md`](docs/stages/stage-01-monolith.md)
@@ -48,8 +48,15 @@ uv run pytest -q
   [`docs/stages/stage-01-findings.md`](docs/stages/stage-01-findings.md)
   for the measured numbers from the first load test and the first
   real capacity wall it hits.
-- **Stage 02, vertical scaling**: a bigger machine, the database on
-  its own box, and where that stops paying off.
+- **Stage 02, vertical scaling** (current): a tunable connection pool,
+  a bigger machine for the app and database, and more Postgres
+  connection headroom. See
+  [`docs/stages/stage-02-vertical.md`](docs/stages/stage-02-vertical.md)
+  for what changed and the decision rule for when vertical scaling is
+  worth it, and
+  [`docs/stages/stage-02-findings.md`](docs/stages/stage-02-findings.md)
+  for the measured comparison: the stage-01 wall pushed back by tuning,
+  and the new wall (app CPU, not the database) that appears behind it.
 - **Stage 03, horizontal scaling**: several copies of Echo behind a
   load balancer, which forces sessions and media out of the single
   process.
