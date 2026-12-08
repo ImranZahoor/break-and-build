@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from echo.config import Settings, get_settings
 from echo.db import Base, get_session
 from echo.main import create_app
+from echo.media import make_media_store
 
 settings = get_settings()
 
@@ -74,6 +75,12 @@ async def client(db_session: AsyncSession, tmp_path) -> AsyncIterator[AsyncClien
 
     app.dependency_overrides[get_session] = _get_session_override
     app.dependency_overrides[get_settings] = _get_settings_override
+
+    # create_app() already built app.state.media_store from the real,
+    # un-overridden settings (local backend pointed at the repo's "media"
+    # dir). Rebuild it from the tmp_path-scoped settings so tests never
+    # write into that real directory.
+    app.state.media_store = make_media_store(_get_settings_override())
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://testserver") as c:

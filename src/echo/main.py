@@ -4,6 +4,7 @@ from fastapi import FastAPI
 from prometheus_fastapi_instrumentator import Instrumentator
 
 from echo.config import get_settings
+from echo.media import make_media_store
 from echo.routers import auth, drops, posts, social
 from echo.sessions import make_session_store
 
@@ -15,6 +16,11 @@ def create_app() -> FastAPI:
     # sessions.py): "memory" (default, one per app instance) or "redis"
     # (shared across instances, the fix for horizontal scaling).
     app.state.session_store = make_session_store(get_settings())
+
+    # Media store backend picked by settings.media_backend (see media.py):
+    # "local" (default, one per app instance) or "s3" (shared across
+    # instances, the fix for horizontal scaling).
+    app.state.media_store = make_media_store(get_settings())
 
     app.include_router(auth.router)
     app.include_router(posts.router)

@@ -1,22 +1,22 @@
 """Posts: create (text + optional image), fetch by id, and serve media.
 
-`GET /media/{path}` reads straight from `media_dir` on local disk (see
-media.py for the stage-01 assumption this rests on). It resolves the
-requested path and checks it stays inside `media_dir` before serving --
-without that check, `..` segments or an absolute path in `path` could read
-arbitrary files off the server's filesystem.
+`GET /media/{path}` streams the object back from whichever `MediaStore`
+`settings.media_backend` selects (see media.py) -- local disk by default,
+or a shared s3 bucket when horizontally scaled. `safe_key` normalizes the
+requested path and rejects anything that could escape the store's
+root/prefix before it ever reaches the store -- without that check, `..`
+segments or an absolute path in `path` could read arbitrary files (local
+disk) or arbitrary objects outside the intended prefix (s3).
 """
 
-from pathlib import Path
-
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi.responses import StreamingResponse
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from echo.config import Settings, get_settings
 from echo.db import get_session
-from echo.media import save_upload
+from echo.media import MediaStore, get_media_store, guess_media_type, safe_key, save_upload
 from echo.models import Like, Post, User
 from echo.schemas import PostPublic
 from echo.sessions import current_user
@@ -42,8 +42,9 @@ async def create_post(
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_session),
     settings: Settings = Depends(get_settings),
+    store: MediaStore = Depends(get_media_store),
 ) -> PostPublic:
-    image_path = await save_upload(image, settings) if image is not None else None
+    image_path = await save_upload(image, settings, store) if image is not None else None
 
     post = Post(author_id=user.id, body=body, image_path=image_path)
     db.add(post)
@@ -63,15 +64,9 @@ async def get_post(post_id: int, db: AsyncSession = Depends(get_session)) -> Pos
 
 
 @router.get("/media/{file_path:path}")
-async def get_media(file_path: str, settings: Settings = Depends(get_settings)) -> FileResponse:
-    media_dir = settings.media_dir.resolve()
-
-    requested = Path(file_path)
-    if requested.is_absolute():
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
-
-    candidate = (media_dir / requested).resolve()
-    if not candidate.is_relative_to(media_dir) or not candidate.is_file():
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
-
-    return FileResponse(candidate)
+async def get_media(
+    file_path: str, store: MediaStore = Depends(get_media_store)
+) -> StreamingResponse:
+    key = safe_key(file_path)
+    stream = await store.open(key)
+    return StreamingResponse(stream, media_type=guess_media_type(key))

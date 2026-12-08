@@ -25,6 +25,19 @@ class Settings(BaseSettings):
     session_backend: Literal["memory", "redis"] = "memory"
     redis_url: str = "redis://redis:6379/0"
 
+    # Media backend: "local" is the stage-01 per-instance disk (see
+    # media.py), kept as the default so the horizontal break (an upload
+    # invisible to a different instance) stays reproducible for teaching.
+    # "s3" is the fix -- MinIO/S3-compatible object storage shared by every
+    # instance; the horizontal compose profile sets MEDIA_BACKEND=s3. The
+    # s3_* defaults point at the compose "minio" service.
+    media_backend: Literal["local", "s3"] = "local"
+    s3_endpoint_url: str | None = "http://minio:9000"
+    s3_bucket: str = "echo-media"
+    s3_access_key: str = "echo"
+    s3_secret_key: str = "echo-media-secret"
+    s3_region: str = "us-east-1"
+
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 
