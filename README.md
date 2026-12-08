@@ -20,7 +20,8 @@ Install dependencies:
 uv sync
 ```
 
-Bring up the full stack (app, Postgres, Prometheus, Grafana, Locust):
+Bring up the full stack (app, Postgres primary and read replica,
+Prometheus, Grafana, Locust):
 
 ```
 docker compose up -d
@@ -28,7 +29,10 @@ docker compose up -d
 
 The app is at `http://localhost:8000` (`/healthz`, `/metrics`),
 Grafana at `http://localhost:3002`, Prometheus at
-`http://localhost:9090`, and Locust at `http://localhost:8089`.
+`http://localhost:9090`, and Locust at `http://localhost:8089`. The
+Postgres primary is published on `localhost:5442` and its streaming
+read replica on `localhost:5443` (same `echo`/`echo` credentials,
+read-only; the app does not read from it yet).
 
 For running tests or the app outside Docker, copy `.env.example` to
 `.env` (it already points at the Postgres port Docker Compose
