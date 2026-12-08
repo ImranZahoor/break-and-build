@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -14,6 +15,15 @@ class Settings(BaseSettings):
     db_pool_size: int = Field(default=5, gt=0)
     db_max_overflow: int = Field(default=10, ge=0)
     db_pool_timeout: int = Field(default=30, gt=0)
+
+    # Session backend: "memory" is the stage-01 in-process dict, used by
+    # default so the horizontal break stays reproducible for teaching.
+    # "redis" is the stateless fix (see sessions.py); the horizontal compose
+    # profile sets SESSION_BACKEND=redis. redis_url's default points at the
+    # compose "redis" service; for local (non-docker) runs against a redis
+    # on the host, use redis://localhost:6379/0 instead.
+    session_backend: Literal["memory", "redis"] = "memory"
+    redis_url: str = "redis://redis:6379/0"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

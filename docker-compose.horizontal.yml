@@ -1,19 +1,28 @@
-## Horizontal topology override: nginx + two app replicas, stage-default
-## backends (in-process memory sessions, local-disk media on each
-## container's own filesystem). This is the "before" picture for stage 03
-## -- see docs/stages/stage-03-findings.md for the break this exposes.
+## Horizontal topology override: nginx + two app replicas. Sessions now
+## live in Redis (shared across both replicas) instead of the stage-01
+## in-process dict -- see docs/stages/stage-03-findings.md for the break
+## this fixes, and src/echo/sessions.py for the backend itself. Media
+## still writes to each container's own local disk (Task 3's fix).
 ##
 ## Run alongside the base compose file, naming only the services this
 ## profile needs (the base `app` service and its host port 8000 stay out
 ## of the way):
 ##
 ##   docker compose -f docker-compose.yml -f docker-compose.horizontal.yml \
-##     up -d db app1 app2 nginx
+##     up -d db redis app1 app2 nginx
 ##
-## The single-instance path (`docker compose up -d`) is untouched and
-## keeps working on its own.
+## The single-instance path (`docker compose up -d`) is untouched, keeps
+## the memory session backend by default, and keeps working on its own.
 
 services:
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
   app1:
     build: .
     environment:
@@ -23,10 +32,14 @@ services:
       DB_POOL_SIZE: ${DB_POOL_SIZE:-5}
       DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-10}
       DB_POOL_TIMEOUT: ${DB_POOL_TIMEOUT:-30}
+      SESSION_BACKEND: redis
+      REDIS_URL: redis://redis:6379/0
     cpus: ${APP_CPUS:-1}
     mem_limit: ${APP_MEMORY:-512m}
     depends_on:
       db:
+        condition: service_healthy
+      redis:
         condition: service_healthy
 
   app2:
@@ -38,10 +51,14 @@ services:
       DB_POOL_SIZE: ${DB_POOL_SIZE:-5}
       DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-10}
       DB_POOL_TIMEOUT: ${DB_POOL_TIMEOUT:-30}
+      SESSION_BACKEND: redis
+      REDIS_URL: redis://redis:6379/0
     cpus: ${APP_CPUS:-1}
     mem_limit: ${APP_MEMORY:-512m}
     depends_on:
       db:
+        condition: service_healthy
+      redis:
         condition: service_healthy
 
   nginx:

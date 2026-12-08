@@ -3,15 +3,18 @@
 from fastapi import FastAPI
 from prometheus_fastapi_instrumentator import Instrumentator
 
+from echo.config import get_settings
 from echo.routers import auth, drops, posts, social
-from echo.sessions import SessionStore
+from echo.sessions import make_session_store
 
 
 def create_app() -> FastAPI:
     app = FastAPI(title="echo")
 
-    # In-process session store, one per app instance (see sessions.py).
-    app.state.session_store = SessionStore()
+    # Session store backend picked by settings.session_backend (see
+    # sessions.py): "memory" (default, one per app instance) or "redis"
+    # (shared across instances, the fix for horizontal scaling).
+    app.state.session_store = make_session_store(get_settings())
 
     app.include_router(auth.router)
     app.include_router(posts.router)

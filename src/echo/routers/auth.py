@@ -52,7 +52,7 @@ async def login(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid credentials"
         )
 
-    token = store.create(user.id)
+    token = await store.create(user.id)
     response.set_cookie(SESSION_COOKIE_NAME, token, httponly=True, samesite="lax")
     return user
 
@@ -64,7 +64,7 @@ async def logout(
     echo_session: str | None = Cookie(default=None),
 ) -> None:
     if echo_session is not None:
-        store.delete(echo_session)
+        await store.delete(echo_session)
     response.delete_cookie(SESSION_COOKIE_NAME)
 
 
