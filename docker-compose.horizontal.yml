@@ -1,0 +1,55 @@
+## Horizontal topology override: nginx + two app replicas, stage-default
+## backends (in-process memory sessions, local-disk media on each
+## container's own filesystem). This is the "before" picture for stage 03
+## -- see docs/stages/stage-03-findings.md for the break this exposes.
+##
+## Run alongside the base compose file, naming only the services this
+## profile needs (the base `app` service and its host port 8000 stay out
+## of the way):
+##
+##   docker compose -f docker-compose.yml -f docker-compose.horizontal.yml \
+##     up -d db app1 app2 nginx
+##
+## The single-instance path (`docker compose up -d`) is untouched and
+## keeps working on its own.
+
+services:
+  app1:
+    build: .
+    environment:
+      DATABASE_URL: postgresql+asyncpg://echo:echo@db:5432/echo
+      MEDIA_DIR: media
+      MAX_UPLOAD_BYTES: "5000000"
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-5}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-10}
+      DB_POOL_TIMEOUT: ${DB_POOL_TIMEOUT:-30}
+    cpus: ${APP_CPUS:-1}
+    mem_limit: ${APP_MEMORY:-512m}
+    depends_on:
+      db:
+        condition: service_healthy
+
+  app2:
+    build: .
+    environment:
+      DATABASE_URL: postgresql+asyncpg://echo:echo@db:5432/echo
+      MEDIA_DIR: media
+      MAX_UPLOAD_BYTES: "5000000"
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-5}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-10}
+      DB_POOL_TIMEOUT: ${DB_POOL_TIMEOUT:-30}
+    cpus: ${APP_CPUS:-1}
+    mem_limit: ${APP_MEMORY:-512m}
+    depends_on:
+      db:
+        condition: service_healthy
+
+  nginx:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./ops/nginx.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - "8088:80"
+    depends_on:
+      - app1
+      - app2
