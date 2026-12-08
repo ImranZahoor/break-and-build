@@ -93,13 +93,19 @@ async def test_s3_media_uploaded_then_retrievable(s3_as_user):
     assert r.status_code == 201
     image_url = r.json()["image_url"]
     assert image_url is not None
+    key = image_url.removeprefix("/media/")
 
-    # Simulate a different instance serving the request: the s3 store is
-    # shared, so a fresh client against the same backend must see the same
-    # bytes a different instance uploaded.
-    media = await s3_as_user.get(image_url)
-    assert media.status_code == 200
-    assert media.content == image_bytes
+    # Prove cross-instance visibility for real: construct a second,
+    # independently wired S3MediaStore (its own boto3 client) against the
+    # same bucket, mirroring how test_sessions_backend.py proves the redis
+    # backend works across two separate RedisSessionStore instances. A
+    # different app instance behind the load balancer would do exactly
+    # this, so retrieval must not go back through the uploading instance's
+    # own store.
+    second_store = make_media_store(get_settings().model_copy(update=S3_SETTINGS_OVERRIDES))
+    stream = await second_store.open(key)
+    retrieved = b"".join([chunk async for chunk in stream])
+    assert retrieved == image_bytes
 
 
 async def test_s3_backend_rejects_non_image_415_and_oversized_413(s3_as_user):

@@ -31,8 +31,10 @@ services:
   # now also 401s on anonymous pulls). Using the Bitnami image instead,
   # since it is S3-API-compatible and still public. Verified by hand on
   # this machine: see docs/stages/stage-03-findings.md "after" section.
+  # Pinned by digest (resolved from the then-current :latest tag) rather
+  # than a mutable tag, so `docker compose up` stays reproducible.
   minio:
-    image: bitnamilegacy/minio:latest
+    image: bitnamilegacy/minio@sha256:451fe6858cb770cc9d0e77ba811ce287420f781c7c1b806a386f6896471a349c
     environment:
       MINIO_ROOT_USER: echo
       MINIO_ROOT_PASSWORD: echo-media-secret

@@ -139,10 +139,18 @@ class LocalDiskMediaStore:
         if not candidate.is_relative_to(media_dir) or not candidate.is_file():
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
+        # Both the open and each read are blocking filesystem calls, so run
+        # them in a thread the same way S3MediaStore.open runs its socket
+        # reads in a thread -- otherwise a slow local disk blocks the event
+        # loop for every other request while this one streams.
+        f = await asyncio.to_thread(candidate.open, "rb")
+
         async def _iter() -> AsyncIterator[bytes]:
-            with candidate.open("rb") as f:
-                while chunk := f.read(_CHUNK_SIZE):
+            try:
+                while chunk := await asyncio.to_thread(f.read, _CHUNK_SIZE):
                     yield chunk
+            finally:
+                f.close()
 
         return _iter()
 
