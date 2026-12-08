@@ -15,7 +15,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from echo.config import Settings, get_settings
-from echo.db import get_session
+from echo.db import get_read_session, get_session
 from echo.media import MediaStore, get_media_store, guess_media_type, safe_key, save_upload
 from echo.models import Like, Post, User
 from echo.schemas import PostPublic
@@ -56,7 +56,7 @@ async def create_post(
 
 
 @router.get("/posts/{post_id}", response_model=PostPublic)
-async def get_post(post_id: int, db: AsyncSession = Depends(get_session)) -> PostPublic:
+async def get_post(post_id: int, db: AsyncSession = Depends(get_read_session)) -> PostPublic:
     post = await db.get(Post, post_id)
     if post is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="post not found")

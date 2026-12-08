@@ -9,7 +9,12 @@ from echo.db import get_session
 from echo.models import User
 from echo.schemas import UserCredentials, UserCreate, UserPublic
 from echo.security import DUMMY_PASSWORD_HASH, hash_password, verify_password
-from echo.sessions import SESSION_COOKIE_NAME, SessionStore, current_user, get_session_store
+from echo.sessions import (
+    SESSION_COOKIE_NAME,
+    SessionStore,
+    current_user_read,
+    get_session_store,
+)
 
 router = APIRouter()
 
@@ -69,5 +74,5 @@ async def logout(
 
 
 @router.get("/me", response_model=UserPublic)
-async def me(user: User = Depends(current_user)) -> User:
+async def me(user: User = Depends(current_user_read)) -> User:
     return user

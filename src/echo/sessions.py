@@ -22,7 +22,7 @@ from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from echo.config import Settings
-from echo.db import get_session
+from echo.db import get_read_session, get_session
 from echo.models import User
 
 SESSION_COOKIE_NAME = "echo_session"
@@ -104,12 +104,11 @@ def get_session_store(request: Request) -> SessionStore:
     return request.app.state.session_store
 
 
-async def current_user(
-    echo_session: str | None = Cookie(default=None),
-    store: SessionStore = Depends(get_session_store),
-    db: AsyncSession = Depends(get_session),
+async def _resolve_current_user(
+    echo_session: str | None, store: SessionStore, db: AsyncSession
 ) -> User:
-    """Resolve the logged-in User from the `echo_session` cookie, or 401."""
+    """Shared lookup behind `current_user`/`current_user_read`: resolve the
+    logged-in User from the `echo_session` cookie, or 401."""
     unauthorized = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED, detail="not authenticated"
     )
@@ -126,3 +125,22 @@ async def current_user(
         raise unauthorized
 
     return user
+
+
+async def current_user(
+    echo_session: str | None = Cookie(default=None),
+    store: SessionStore = Depends(get_session_store),
+    db: AsyncSession = Depends(get_session),
+) -> User:
+    """Auth dependency for write routes: looks the user up via the primary."""
+    return await _resolve_current_user(echo_session, store, db)
+
+
+async def current_user_read(
+    echo_session: str | None = Cookie(default=None),
+    store: SessionStore = Depends(get_session_store),
+    db: AsyncSession = Depends(get_read_session),
+) -> User:
+    """Auth dependency for read-only routes (the feed, /me): looks the user
+    up via the read session instead of the primary."""
+    return await _resolve_current_user(echo_session, store, db)

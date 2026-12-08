@@ -14,10 +14,10 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from echo.db import get_session
+from echo.db import get_read_session, get_session
 from echo.models import Follow, Like, Post, User
 from echo.schemas import FeedPost
-from echo.sessions import current_user
+from echo.sessions import current_user, current_user_read
 
 router = APIRouter()
 
@@ -91,8 +91,8 @@ def _feed_post(post: Post) -> FeedPost:
 async def get_feed(
     limit: int = Query(default=20, ge=1, le=100),
     cursor: int | None = Query(default=None),
-    user: User = Depends(current_user),
-    db: AsyncSession = Depends(get_session),
+    user: User = Depends(current_user_read),
+    db: AsyncSession = Depends(get_read_session),
 ) -> list[FeedPost]:
     # Fan-out-on-read: join the follow graph against posts at request time.
     stmt = (

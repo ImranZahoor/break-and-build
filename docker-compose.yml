@@ -32,8 +32,8 @@ services:
   # against the primary on first boot (see ops/postgres/replica-entrypoint.sh),
   # then follows the primary's WAL stream. Postgres standbys reject writes
   # by construction, so this is read-only for free. Published on 5443 so
-  # it can be reached from the host; nothing reads from it yet, that lands
-  # in a later stage-04a task.
+  # it can be reached from the host. `app`'s REPLICA_DATABASE_URL points
+  # read-only routes at this service (see src/echo/db.py get_read_session).
   db-replica:
     image: postgres:16-alpine
     environment:
@@ -64,6 +64,7 @@ services:
     build: .
     environment:
       DATABASE_URL: postgresql+asyncpg://echo:echo@db:5432/echo
+      REPLICA_DATABASE_URL: postgresql+asyncpg://echo:echo@db-replica:5432/echo
       MEDIA_DIR: media
       MAX_UPLOAD_BYTES: "5000000"
       DB_POOL_SIZE: ${DB_POOL_SIZE:-5}
@@ -75,6 +76,8 @@ services:
       - "8000:8000"
     depends_on:
       db:
+        condition: service_healthy
+      db-replica:
         condition: service_healthy
 
   prometheus:

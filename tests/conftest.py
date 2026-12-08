@@ -9,7 +9,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from echo.config import Settings, get_settings
-from echo.db import Base, get_session
+from echo.db import Base, get_read_session, get_session
 from echo.main import create_app
 from echo.media import make_media_store
 
@@ -61,7 +61,8 @@ async def db_session() -> AsyncIterator[AsyncSession]:
 async def client(db_session: AsyncSession, tmp_path) -> AsyncIterator[AsyncClient]:
     """An httpx.AsyncClient bound to the app via ASGI transport.
 
-    Overrides `get_session` (per-test db session) and `get_settings` (so
+    Overrides `get_session`/`get_read_session` (both to the same per-test db
+    session, since tests have no second database) and `get_settings` (so
     `media_dir` points at a per-test tmp dir -- the suite must never write
     into the repo's real media directory).
     """
@@ -74,6 +75,7 @@ async def client(db_session: AsyncSession, tmp_path) -> AsyncIterator[AsyncClien
         return settings.model_copy(update={"media_dir": tmp_path})
 
     app.dependency_overrides[get_session] = _get_session_override
+    app.dependency_overrides[get_read_session] = _get_session_override
     app.dependency_overrides[get_settings] = _get_settings_override
 
     # create_app() already built app.state.media_store from the real,
