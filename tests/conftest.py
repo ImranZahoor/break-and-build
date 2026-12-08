@@ -1,0 +1,102 @@
+"""Test harness: async Postgres session per test (disposable schema) + ASGI client."""
+
+import uuid
+from collections.abc import AsyncIterator
+
+import pytest_asyncio
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+from echo.config import Settings, get_settings
+from echo.db import Base, get_session
+from echo.main import create_app
+from echo.media import make_media_store
+
+settings = get_settings()
+
+
+@pytest_asyncio.fixture
+async def db_session() -> AsyncIterator[AsyncSession]:
+    """A rolled-back AsyncSession scoped to a disposable Postgres schema per test."""
+    schema = f"test_{uuid.uuid4().hex[:12]}"
+    engine = create_async_engine(settings.database_url, future=True)
+
+    async with engine.begin() as conn:
+        await conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+
+    try:
+        connection = await engine.connect()
+        connection = await connection.execution_options(
+            schema_translate_map={None: schema}
+        )
+        # Begin the transaction BEFORE issuing DDL: running create_all first
+        # would autobegin, and the later explicit begin() would then raise
+        # InvalidRequestError. The session joins this transaction via a
+        # savepoint, so a test's commit() stays contained and teardown's
+        # rollback() reverts everything.
+        transaction = await connection.begin()
+        await connection.run_sync(Base.metadata.create_all)
+
+        session_factory = async_sessionmaker(
+            bind=connection,
+            expire_on_commit=False,
+            join_transaction_mode="create_savepoint",
+        )
+        session = session_factory()
+
+        try:
+            yield session
+        finally:
+            await session.close()
+            await transaction.rollback()
+            await connection.close()
+    finally:
+        async with engine.begin() as conn:
+            await conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def client(db_session: AsyncSession, tmp_path) -> AsyncIterator[AsyncClient]:
+    """An httpx.AsyncClient bound to the app via ASGI transport.
+
+    Overrides `get_session` (per-test db session) and `get_settings` (so
+    `media_dir` points at a per-test tmp dir -- the suite must never write
+    into the repo's real media directory).
+    """
+    app = create_app()
+
+    async def _get_session_override() -> AsyncIterator[AsyncSession]:
+        yield db_session
+
+    def _get_settings_override() -> Settings:
+        return settings.model_copy(update={"media_dir": tmp_path})
+
+    app.dependency_overrides[get_session] = _get_session_override
+    app.dependency_overrides[get_settings] = _get_settings_override
+
+    # create_app() already built app.state.media_store from the real,
+    # un-overridden settings (local backend pointed at the repo's "media"
+    # dir). Rebuild it from the tmp_path-scoped settings so tests never
+    # write into that real directory.
+    app.state.media_store = make_media_store(_get_settings_override())
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as c:
+        yield c
+
+
+@pytest_asyncio.fixture
+async def as_user(client: AsyncClient) -> AsyncClient:
+    """`client`, but signed up + logged in as a fresh user (session cookie set)."""
+    username = f"user_{uuid.uuid4().hex[:12]}"
+    password = "secret123"
+
+    r = await client.post("/auth/signup", json={"username": username, "password": password})
+    assert r.status_code == 201
+
+    r = await client.post("/auth/login", json={"username": username, "password": password})
+    assert r.status_code == 200
+
+    return client

@@ -1,3 +1,88 @@
-# break-and-build
+# Echo
 
-Practical system design, built hands-on. See docs/ for the course design and build plan.
+Echo is a small social-feed app. You sign up, post text and an image,
+follow people, see a feed, like posts, and claim a limited-capacity
+Drop. It is built from scratch and then evolved stage by stage under
+deliberate load, as the running example for a practical system design
+course. Each
+stage is a working app that gets load-tested until something real
+breaks, the break gets diagnosed with actual metrics, then fixed, with
+the tradeoff named before moving on.
+
+## Quickstart
+
+Prerequisites: [uv](https://docs.astral.sh/uv/), Docker, and Docker
+Compose.
+
+Install dependencies:
+
+```
+uv sync
+```
+
+Bring up the full stack (app, Postgres, Prometheus, Grafana, Locust):
+
+```
+docker compose up -d
+```
+
+The app is at `http://localhost:8000` (`/healthz`, `/metrics`),
+Grafana at `http://localhost:3002`, Prometheus at
+`http://localhost:9090`, and Locust at `http://localhost:8089`.
+
+For running tests or the app outside Docker, copy `.env.example` to
+`.env` (it already points at the Postgres port Docker Compose
+publishes on the host) and run:
+
+```
+uv run pytest -q
+```
+
+## Stage map
+
+- **Stage 01, monolith**: one FastAPI process, one Postgres
+  instance, in-process sessions, local-disk media, a naive
+  check-then-act Drops claim. See
+  [`docs/stages/stage-01-monolith.md`](docs/stages/stage-01-monolith.md)
+  for how to run it and what it deliberately assumes, and
+  [`docs/stages/stage-01-findings.md`](docs/stages/stage-01-findings.md)
+  for the measured numbers from the first load test and the first
+  real capacity wall it hits.
+- **Stage 02, vertical scaling**: a tunable connection pool,
+  a bigger machine for the app and database, and more Postgres
+  connection headroom. See
+  [`docs/stages/stage-02-vertical.md`](docs/stages/stage-02-vertical.md)
+  for what changed and the decision rule for when vertical scaling is
+  worth it, and
+  [`docs/stages/stage-02-findings.md`](docs/stages/stage-02-findings.md)
+  for the measured comparison: the stage-01 wall pushed back by tuning,
+  and the new wall (app CPU, not the database) that appears behind it.
+- **Stage 03, horizontal scaling** (current): several copies of Echo
+  behind an nginx load balancer, which immediately breaks the stage-01
+  in-process session store and local-disk media (a logged-in user gets
+  randomly logged out, uploaded images 404 about half the time) because
+  that state is trapped in one process. The fix makes the app stateless:
+  sessions move to Redis and media to a shared object store (MinIO),
+  both pluggable via `SESSION_BACKEND` / `MEDIA_BACKEND`. See
+  [`docs/stages/stage-03-horizontal.md`](docs/stages/stage-03-horizontal.md)
+  for what horizontal scaling did, why sticky sessions are an
+  anti-pattern, the new shared dependencies and how redundancy addresses
+  them, and the decision rules, and
+  [`docs/stages/stage-03-findings.md`](docs/stages/stage-03-findings.md)
+  for the measured before (the break) and after (both breaks gone, and
+  throughput scaling past the stage-02 single-box ceiling). Run it with
+  the horizontal compose profile:
+  ```
+  docker compose -f docker-compose.yml -f docker-compose.horizontal.yml \
+    up -d db redis minio app1 app2 nginx
+  ```
+  which serves the load-balanced app at `http://localhost:8088`.
+- **Later stages, the data tier**: read replicas, caching, queues,
+  and locking the Drops race for real.
+
+Later stages aren't built yet; this README will grow a stage map entry
+as each one lands.
+
+See
+[`docs/2026-12-07-practical-system-design-course-design.md`](docs/2026-12-07-practical-system-design-course-design.md)
+for the full course design.

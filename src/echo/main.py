@@ -1,0 +1,41 @@
+"""App factory. Routers for auth/posts/etc. register here in later tasks."""
+
+from fastapi import FastAPI
+from prometheus_fastapi_instrumentator import Instrumentator
+
+from echo.config import get_settings
+from echo.media import make_media_store
+from echo.routers import auth, drops, posts, social
+from echo.sessions import make_session_store
+
+
+def create_app() -> FastAPI:
+    app = FastAPI(title="echo")
+
+    # Session store backend picked by settings.session_backend (see
+    # sessions.py): "memory" (default, one per app instance) or "redis"
+    # (shared across instances, the fix for horizontal scaling).
+    app.state.session_store = make_session_store(get_settings())
+
+    # Media store backend picked by settings.media_backend (see media.py):
+    # "local" (default, one per app instance) or "s3" (shared across
+    # instances, the fix for horizontal scaling).
+    app.state.media_store = make_media_store(get_settings())
+
+    app.include_router(auth.router)
+    app.include_router(posts.router)
+    app.include_router(social.router)
+    app.include_router(drops.router)
+
+    # Exposes GET /metrics with the default request-duration histogram
+    # (http_request_duration_seconds) plus request counts, in flight, etc.
+    Instrumentator().instrument(app).expose(app)
+
+    @app.get("/healthz")
+    async def healthz() -> dict[str, str]:
+        return {"status": "ok"}
+
+    return app
+
+
+app = create_app()
