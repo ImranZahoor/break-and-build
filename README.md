@@ -48,7 +48,7 @@ uv run pytest -q
   [`docs/stages/stage-01-findings.md`](docs/stages/stage-01-findings.md)
   for the measured numbers from the first load test and the first
   real capacity wall it hits.
-- **Stage 02, vertical scaling** (current): a tunable connection pool,
+- **Stage 02, vertical scaling**: a tunable connection pool,
   a bigger machine for the app and database, and more Postgres
   connection headroom. See
   [`docs/stages/stage-02-vertical.md`](docs/stages/stage-02-vertical.md)
@@ -57,9 +57,26 @@ uv run pytest -q
   [`docs/stages/stage-02-findings.md`](docs/stages/stage-02-findings.md)
   for the measured comparison: the stage-01 wall pushed back by tuning,
   and the new wall (app CPU, not the database) that appears behind it.
-- **Stage 03, horizontal scaling**: several copies of Echo behind a
-  load balancer, which forces sessions and media out of the single
-  process.
+- **Stage 03, horizontal scaling** (current): several copies of Echo
+  behind an nginx load balancer, which immediately breaks the stage-01
+  in-process session store and local-disk media (a logged-in user gets
+  randomly logged out, uploaded images 404 about half the time) because
+  that state is trapped in one process. The fix makes the app stateless:
+  sessions move to Redis and media to a shared object store (MinIO),
+  both pluggable via `SESSION_BACKEND` / `MEDIA_BACKEND`. See
+  [`docs/stages/stage-03-horizontal.md`](docs/stages/stage-03-horizontal.md)
+  for what horizontal scaling did, why sticky sessions are an
+  anti-pattern, the new shared dependencies and how redundancy addresses
+  them, and the decision rules, and
+  [`docs/stages/stage-03-findings.md`](docs/stages/stage-03-findings.md)
+  for the measured before (the break) and after (both breaks gone, and
+  throughput scaling past the stage-02 single-box ceiling). Run it with
+  the horizontal compose profile:
+  ```
+  docker compose -f docker-compose.yml -f docker-compose.horizontal.yml \
+    up -d db redis minio app1 app2 nginx
+  ```
+  which serves the load-balanced app at `http://localhost:8088`.
 - **Later stages, the data tier**: read replicas, caching, queues,
   and locking the Drops race for real.
 

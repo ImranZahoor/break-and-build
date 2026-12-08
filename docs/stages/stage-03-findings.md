@@ -229,3 +229,207 @@ requests (health checks, metrics scrapes, prior test traffic) already
 passed through the same upstream before the sequence shown. The
 mechanism, alternating success and failure tied to which instance
 answers, is the reproducible part.
+
+## After: the fixed topology
+
+Tasks 2 and 3 moved the two pieces of per-process state out of the app
+process. Sessions now live in Redis (`SESSION_BACKEND=redis`,
+`src/echo/sessions.py`) and media lives in a shared MinIO bucket
+(`MEDIA_BACKEND=s3`, `src/echo/media.py`). Task 4 brought up the full
+fixed stack and confirmed, by hand, that both breaks are gone and that
+the app instances genuinely reach Redis and MinIO end to end.
+
+Setup (the full profile, every backing service plus both replicas):
+
+```
+docker compose -f docker-compose.yml -f docker-compose.horizontal.yml \
+  up -d db redis minio app1 app2 nginx
+```
+
+All six containers come up healthy. `db`, `redis`, and `minio` each have
+a compose healthcheck, and `app1`/`app2` now have one too (a tiny
+`urllib` GET against their own `/healthz`), so `nginx` waits for both
+replicas to pass before it starts routing.
+
+### The sessions break is gone
+
+Sign up and log in once through the load balancer, then replay the same
+cookie against `/me` six times:
+
+```
+signup -> 201
+login  -> 200
+me req 1 -> 200
+me req 2 -> 200
+me req 3 -> 200
+me req 4 -> 200
+me req 5 -> 200
+me req 6 -> 200
+```
+
+Six for six, where the stage-01 defaults alternated 401/200. The
+app1/app2 logs confirm the requests really did land on both instances
+(not one lucky instance), and the token is genuinely in Redis, not in
+either process:
+
+```
+docker exec break-and-build-redis-1 redis-cli DBSIZE
+# (integer) 1    the one session token, visible to both app instances
+```
+
+So the connection is real: app1 wrote the token to Redis on login, and
+app2 read that same token back out of Redis on the `/me` calls that
+round-robined onto it. `REDIS_URL` resolves to `redis://redis:6379/0`
+(the compose `redis` service on its default port 6379), confirmed by the
+token actually appearing in that Redis and by app2 answering 200 for a
+session it never created locally.
+
+### The media break is gone
+
+Upload one image through the load balancer, then fetch its `image_url`
+six times:
+
+```
+POST /posts -> 201   {"image_url":"/media/71cd8447ca414b00bc00f7d9fc699990.png", ...}
+img req 1 -> 200
+img req 2 -> 200
+img req 3 -> 200
+img req 4 -> 200
+img req 5 -> 200
+img req 6 -> 200
+```
+
+Six for six, split across both instances, where the stage-01 defaults
+alternated 404/200. The object lives in MinIO, not on either
+container's local disk:
+
+```
+docker exec break-and-build-app1-1 sh -c "ls media/ 2>/dev/null || echo none"
+# none        no local media dir on app1
+docker exec break-and-build-app2-1 sh -c "ls media/ 2>/dev/null || echo none"
+# none        no local media dir on app2
+mc ls local/echo-media/media/
+# 71cd8447ca414b00bc00f7d9fc699990.png    the object, in the shared bucket
+```
+
+Both instances serve the image by reading it back out of the same bucket
+over `S3_ENDPOINT_URL=http://minio:9000`, so the instance that answers a
+given `<img>` request no longer has to be the one that received the
+upload.
+
+### A real bug the full-stack bring-up surfaced
+
+Bringing up both replicas against a brand new MinIO exposed a startup
+race that the single-instance and test paths never hit:
+`S3MediaStore._ensure_bucket` did a head-then-create, and two instances
+booting at once both saw the bucket missing and both called
+`create_bucket`. The loser of that race got `BucketAlreadyOwnedByYou`,
+an uncaught error that crashed that instance on boot (and compose has no
+restart policy on the app services, so it stayed down). This was a
+genuine correctness bug, not a documentation nicety, so it was fixed
+rather than written around: `_ensure_bucket` now treats
+`BucketAlreadyOwnedByYou` / `BucketAlreadyExists` from `create_bucket`
+as success and re-raises anything else. A cold boot against a fresh
+`echo-minio-data` volume now brings both replicas up healthy with zero
+bucket errors in either log, verified directly.
+
+### The load balancer now survives a dead instance
+
+`ops/nginx.conf` gained a passive health check
+(`max_fails=2 fail_timeout=10s` per upstream, plus
+`proxy_next_upstream`). With the stack up, stopping `app2` and then
+sending twenty requests through nginx returns `200` on all twenty:
+nginx retries the request against the surviving instance and, after two
+failed attempts, marks the dead one down and stops sending it traffic
+for `fail_timeout`. No client sees a 502. Before this, a request that
+round-robined onto the dead instance would simply fail.
+
+### Scaling numbers (illustrative)
+
+The point of horizontal scaling is that it removes the single-box
+ceiling stage 02 ended on, so the same Locust scenario (1000 users,
+spawn rate 200, 90s) was run against the single box and against two
+replicas. Same caveat as stage 02: this is one laptop sharing a Docker
+daemon with a couple dozen unrelated containers, so the absolute numbers
+are illustrative, not a clean benchmark. The shape of the comparison is
+the part worth trusting.
+
+Baseline, single box, stage-01 default pool (1 cpu / 512m, pool 5+10),
+the stage-02 wall reproduced as a control:
+
+```
+1520 reqs in 90s    294 failures (19.34%)    p50=12000ms  p99=85000ms
+app log: 296x "QueuePool limit of size 5 overflow 10 reached, connection timed out"
+```
+
+Two replicas, hardened load balancer, same total CPU budget as
+stage-02's tuned single box (2 instances x 2 cpu / 1g = 4 cpu total),
+each instance keeping the stage-01 default pool (5+10):
+
+```
+61078 reqs in 90s   0 failures (0.00%)       p50=170ms    p99=22000ms
+RPS sustained ~1377 during the ramp
+app logs: 0x QueuePool errors on either instance
+```
+
+Compared with stage-02's tuned single box (4 cpu / 2g, pool 60), which
+did 26429 reqs with a 6.00% error rate and p99 of 37000ms, the two
+replicas did roughly 2.3x the requests, at a 0% error rate instead of
+6%, with a lower p99, on the same 4 cpu total. And the stage-01/02
+`QueuePool` wall did not appear at all this time, even though each
+instance kept the small default pool, because the CPU-bound signup and
+login hashing is now split across two processes instead of piling onto
+one.
+
+Sampling `docker stats` during the run shows where the ceiling moved:
+
+```
+break-and-build-app1-1   cpu ~198-200%  (of 200%, its 2-cpu allocation)
+break-and-build-app2-1   cpu ~197-200%  (of 200%, its 2-cpu allocation)
+break-and-build-db-1     cpu ~1-3%      (of its allocation)
+```
+
+Both app instances sit pegged at their allocated ceiling while Postgres
+is nearly idle. This is the stage-02 finding again (the app process is
+CPU-bound on Argon2, the database is not the bottleneck), except the
+answer is now additive: the same app-CPU wall is simply spread across
+more boxes, and aggregate throughput roughly doubled by adding a second
+one. That is the whole pitch of horizontal scaling. Postgres staying
+idle at 2% also foreshadows the next stage: the database is now the
+shared dependency that every added instance leans on harder, and it is
+where the next wall will show up.
+
+One honest caveat found while measuring: the first horizontal runs threw
+a large number of `RemoteDisconnected` / connection-reset errors, not
+app errors but nginx closing connections, because the default
+`worker_connections 256` in `ops/nginx.conf` was fine for the handful of
+curl calls in the break demo but far too low for real load (a proxied
+request holds a client-side and an upstream-side connection at once).
+Raising it to 4096 (part of the Task 4 LB hardening) removed those
+errors and produced the clean numbers above. The numbers are illustrative
+for this machine; the pattern (no session/media break, no QueuePool
+wall, both app instances CPU-bound, database idle, throughput scaling
+with instance count) is the reproducible part.
+
+## Reproducing the after
+
+1. `docker compose -f docker-compose.yml -f docker-compose.horizontal.yml up -d db redis minio app1 app2 nginx`
+   and wait for all six to report healthy.
+2. Sign up and log in through `localhost:8088`, keep the cookie, loop
+   `GET /me` through the same URL, and confirm every response is 200.
+   Cross-check `redis-cli DBSIZE` and the app1/app2 logs to see both
+   instances answering a token only one of them created.
+3. Upload a post with an image through `localhost:8088`, loop `GET` on
+   the returned `image_url`, and confirm every response is 200. Confirm
+   with `docker exec <app> ls media/` that neither container has a local
+   copy and with `mc ls local/echo-media/media/` that the object is in
+   the bucket.
+4. `docker stop break-and-build-app2-1`, then loop a handful of requests
+   through `localhost:8088` and confirm they all still return 200 while
+   one instance is down. `docker start break-and-build-app2-1` to
+   restore it.
+5. For the scaling comparison, run the headless Locust scenario against
+   the single box (`--host http://app:8000`) and then against nginx
+   (`--host http://nginx:80`) at `-u 1000 -r 200 -t 90s`, watching
+   `docker stats` during each.
+6. `docker compose -f docker-compose.yml -f docker-compose.horizontal.yml down`.

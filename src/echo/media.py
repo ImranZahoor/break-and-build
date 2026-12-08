@@ -180,7 +180,18 @@ class S3MediaStore:
         try:
             self._client.head_bucket(Bucket=self._bucket)
         except ClientError:
-            self._client.create_bucket(Bucket=self._bucket)
+            # The bucket is missing, create it. Two app instances starting
+            # at once both see it missing and both try to create it (see
+            # docs/stages/stage-03-findings.md "after" section): the loser
+            # of that race gets BucketAlreadyOwnedByYou / BucketAlreadyExists,
+            # which is a success for our purposes, not an error. Swallow it;
+            # re-raise anything else.
+            try:
+                self._client.create_bucket(Bucket=self._bucket)
+            except ClientError as exc:
+                code = exc.response.get("Error", {}).get("Code")
+                if code not in ("BucketAlreadyOwnedByYou", "BucketAlreadyExists"):
+                    raise
 
     def _full_key(self, key: str) -> str:
         full_key = f"{_S3_PREFIX}/{key}"
