@@ -28,6 +28,14 @@ Two things come out of this for a modest amount of new infrastructure:
   primary is lost (not wired up in this stage; that is its own piece of
   work, not a side effect of adding the replica).
 
+This local setup keeps WAL around for the replica with `wal_keep_size`
+(see `docker-compose.yml`), a fixed amount of WAL kept on the primary
+regardless of whether a replica is connected. A production replica
+should use a replication slot instead: a slot makes the primary retain
+exactly the WAL a specific replica still needs, however long that takes,
+so a replica outage longer than `wal_keep_size` can cover does not force
+a fresh `pg_basebackup`.
+
 Wiring this into the app is one setting: `REPLICA_DATABASE_URL`
 (`.env.example`, `src/echo/config.py`). Unset, `build_read_engine`
 (`src/echo/db.py`) returns the primary engine itself, so single-database
@@ -78,17 +86,18 @@ it falls through to the normal read engine. `current_user_read` uses the
 same session so the auth lookup behind `/me` and the feed gets the same
 treatment, not just the data query.
 
-The marker is set in exactly three places today: signup, login
-(`routers/auth.py`), and `create_post` (`routers/posts.py`). That is a
-deliberate, narrow scope, not full coverage of every write in the app.
-Follow, unfollow, like, and unlike (`routers/social.py`) commit through
-the primary like any other write but do not set the marker, so a user
-who follows someone and immediately reloads their feed has no
-read-your-writes protection for that specific action: if the fresh
-follow edge or a newly-visible post has not reached the replica yet, a
-reload right after can still miss it. This gap is documented, not fixed,
-in this stage; closing it means deciding, action by action, which writes
-are worth the primary-routing cost for the read that follows them.
+The marker is set in these places: signup, login (`routers/auth.py`),
+`create_post` (`routers/posts.py`), and follow, unfollow, like, and
+unlike (`routers/social.py`). That is a deliberate, narrow scope, not
+full coverage of every write in the app. Drops are the one write left
+out: `create_drop` sets no marker, and `GET /drops/{id}` reads through
+the plain read session, not `get_user_aware_read_session`. A user who
+claims or checks a drop right after it is created has no
+read-your-writes protection for that read; if the row has not reached
+the replica yet, it can still come back missing. This gap is
+documented, not fixed, in this stage; closing it means deciding, action
+by action, which writes are worth the primary-routing cost for the read
+that follows them.
 
 Read-your-writes also only protects the user who did the writing. A
 different user reading the same data, someone who follows the author
@@ -123,10 +132,10 @@ replica.
 
 - **Know, explicitly, which writes the read-after-write fix covers, and
   treat the rest as an accepted stale-read window.** Every write that
-  does not set the marker (follow/like here) is one where the author's
-  own next read can still be served stale. Decide this per write based
-  on how jarring that staleness would be to the person who just acted,
-  not by trying to cover every write by default.
+  does not set the marker (Drops here) is one where the author's own
+  next read can still be served stale. Decide this per write based on
+  how jarring that staleness would be to the person who just acted, not
+  by trying to cover every write by default.
 
 - **Lag is a property of the replication topology, not something the
   app can tune away per request.** If a workload needs a hard guarantee

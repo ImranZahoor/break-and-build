@@ -181,17 +181,16 @@ catching up.
 
 ## What read-your-writes does not cover
 
-`mark_recent_write` is only called from `auth.py` (signup, login) and
-`posts.py` (`create_post`). Follow, unfollow, like, and unlike (all in
-`social.py`) commit through the primary like any other write, but none
-of them set the marker. A user who, say, follows someone and then
-immediately reloads their feed expecting the new followee's posts to
-appear has no read-your-writes protection for that specific action; if
-reads are routed to a lagging replica, that feed reload can still miss
-the fresh follow edge or a post from a user they just followed, for
-exactly the reasons shown above. This is a known gap, not something this
-stage closes; read-your-writes here covers the three writes it was built
-for, not every write in the app.
+`mark_recent_write` is called from `auth.py` (signup, login),
+`posts.py` (`create_post`), and `social.py` (follow, unfollow, like,
+unlike). Drops are the write left out: `create_drop` sets no marker,
+and `GET /drops/{id}` reads through the plain read session rather than
+`get_user_aware_read_session`. A user who claims or checks a drop right
+after it is created has no read-your-writes protection for that read;
+if the row has not reached a lagging replica yet, it can still come
+back missing, for exactly the reasons shown above. This is a known gap,
+not something this stage closes; read-your-writes here covers the
+writes it was built for, not every write in the app.
 
 ## Reproducing this
 

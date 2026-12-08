@@ -158,6 +158,38 @@ async def test_other_users_still_read_from_replica(rw_env):
         assert calls == ["replica"]
 
 
+async def test_follower_reads_own_feed_from_primary_after_follow(rw_env):
+    app, calls, primary_factory = rw_env
+
+    async with primary_factory() as setup_session:
+        author = User(
+            username=f"author_{uuid.uuid4().hex[:12]}", password_hash="irrelevant-hash"
+        )
+        setup_session.add(author)
+        await setup_session.commit()
+        await setup_session.refresh(author)
+        author_id = author.id
+
+    async with _make_client(app) as client:
+        username = f"follower_{uuid.uuid4().hex[:12]}"
+        password = "secret123"
+        r = await client.post("/auth/signup", json={"username": username, "password": password})
+        assert r.status_code == 201
+        r = await client.post("/auth/login", json={"username": username, "password": password})
+        assert r.status_code == 200
+
+        calls.clear()
+        r = await client.post(f"/users/{author_id}/follow")
+        assert r.status_code == 204
+
+        calls.clear()
+        r = await client.get("/feed")
+        assert r.status_code == 200
+        # The follow this user just made was served by the primary, not
+        # the replica.
+        assert calls == ["primary"]
+
+
 async def test_signup_login_then_me_resolves_against_primary(rw_env):
     app, calls, _primary_factory = rw_env
 
