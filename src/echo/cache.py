@@ -22,8 +22,29 @@ swallowed. A cache outage must degrade to "every read hits the database"
 layered on top of the database, not a dependency the request path can't
 function without. A loader's own exceptions (e.g. an HTTPException for a
 missing row) are not caught here and propagate normally.
+
+Single-flight: a cold or just-expired hot key draws many concurrent
+requests at once. Without coordination, `get_or_set` runs the loader once
+per request -- a thundering herd hitting the database simultaneously for
+what is logically one cache fill. `RedisCache` keeps an in-process
+`asyncio.Lock` per key: the first caller to miss acquires the key's lock
+and runs the loader; every other concurrent caller for that same key blocks
+on the same lock instead of also calling the loader. Once the lock is
+free, each waiter re-checks the cache before deciding to call the loader
+itself, since the holder will have just populated it. This bounds the herd
+to one loader call per key *per app instance*. It does not coordinate
+across instances -- with several app instances behind a load balancer, each
+instance's first miss still runs the loader once, so N instances means up
+to N loader calls, not one. Closing that gap needs a distributed lock (e.g.
+Redis `SET key NX` with a lease, or `redis-py`'s `Lock`) coordinating across
+instances; that's the production extension, out of scope for this teaching
+stage. The per-key lock dict also just grows for the process lifetime
+(never evicted) -- fine for a teaching stage with a bounded key space, but
+a production version would want to drop a key's lock once its waiters are
+done with it.
 """
 
+import asyncio
 import json
 import logging
 from collections.abc import Awaitable, Callable
@@ -62,32 +83,59 @@ class RedisCache:
 
     def __init__(self, client: Redis) -> None:
         self._client = client
+        # Per-key single-flight locks, in-process only. See module
+        # docstring: this bounds the herd to one loader call per key per
+        # app instance, not across instances.
+        self._locks: dict[str, asyncio.Lock] = {}
 
-    async def get_or_set(self, key: str, loader: Loader, ttl: int) -> Any:
+    async def _read(self, key: str) -> Any | None:
+        """Return the cached value for key, or None on a miss/unreadable
+        value/backend failure (all of which fall back to the loader)."""
         try:
             cached = await self._client.get(key)
         except Exception:
             logger.exception("cache read failed for key %r; falling back to loader", key)
-            cached = None
+            return None
 
-        if cached is not None:
-            try:
-                return json.loads(cached)
-            except Exception:
-                logger.exception(
-                    "cache value for key %r was unreadable; falling back to loader", key
-                )
-
-        # Loader exceptions (e.g. a 404 for a missing post) are not caught
-        # here -- only cache-backend failures are meant to fail open.
-        value = await loader()
+        if cached is None:
+            return None
 
         try:
-            await self._client.set(key, json.dumps(value), ex=ttl)
+            return json.loads(cached)
         except Exception:
-            logger.exception("cache write failed for key %r", key)
+            logger.exception(
+                "cache value for key %r was unreadable; falling back to loader", key
+            )
+            return None
 
-        return value
+    async def get_or_set(self, key: str, loader: Loader, ttl: int) -> Any:
+        cached = await self._read(key)
+        if cached is not None:
+            return cached
+
+        # Miss: single-flight on a per-key lock so N concurrent misses for
+        # the same key run the loader once, not N times. Everyone else
+        # waits here instead of also calling the loader.
+        lock = self._locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            # Re-check: whoever held the lock before us may have just
+            # populated the cache, in which case the loader need not run
+            # again.
+            cached = await self._read(key)
+            if cached is not None:
+                return cached
+
+            # Loader exceptions (e.g. a 404 for a missing post) are not
+            # caught here -- only cache-backend failures are meant to fail
+            # open.
+            value = await loader()
+
+            try:
+                await self._client.set(key, json.dumps(value), ex=ttl)
+            except Exception:
+                logger.exception("cache write failed for key %r", key)
+
+            return value
 
     async def invalidate(self, key: str) -> None:
         try:
