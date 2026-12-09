@@ -131,7 +131,7 @@ uv run pytest -q
   ```
   docker compose up -d db db-replica app
   ```
-- **Stage 04a.3, slow queries and pool exhaustion** (current): a slow
+- **Stage 04a.3, slow queries and pool exhaustion**: a slow
   query holds its connection for its whole duration, and enough
   concurrent slow queries occupy every connection the app's pool has,
   taking down requests that had nothing to do with the slow query along
@@ -149,8 +149,29 @@ uv run pytest -q
   for the pool exhausted before and bounded after, with exact commands
   and output. See "Fault injection with Toxiproxy" above for how to
   route the app through the proxy for this demo.
-- **Later stages, the data tier**: caching, queues, and locking the
-  Drops race for real.
+- **Stage 04b, caching** (current): a Redis-backed cache-aside
+  read-through layer in front of `GET /posts/{id}` (`CACHE_ENABLED`,
+  `src/echo/cache.py`), off by default. Single-flight bounds a stampede
+  on a hot key to one database call per key regardless of how many
+  concurrent requests miss at once; negative caching bounds repeated
+  requests for a key that doesn't exist the same way; TTL jitter spreads
+  a batch of entries' expiries so they don't all miss together. Likes
+  invalidate the cached post explicitly so a count change is visible on
+  the next read, not after a TTL. See
+  [`docs/stages/stage-04b-caching.md`](docs/stages/stage-04b-caching.md)
+  for cache-aside versus write-through/write-behind, the three failure
+  modes and their mitigations, the hot-key (celebrity) problem named and
+  why caching alone doesn't solve it, and the decision rules, and
+  [`docs/stages/stage-04b-findings.md`](docs/stages/stage-04b-findings.md)
+  for the measured miss-then-hit, the stampede bounded to one database
+  call, and negative caching, with exact commands and output. The base
+  compose file has no Redis service; turn caching on by pointing
+  `CACHE_ENABLED=true` and `REDIS_URL` at any reachable Redis (the
+  horizontal profile's `redis` service, or a standalone container) --
+  see `docs/stages/stage-04b-findings.md`'s "Setup" for the exact,
+  reproducible local setup used for its demo.
+- **Later stages, the data tier**: queues and locking the Drops race for
+  real.
 
 Later stages aren't built yet; this README will grow a stage map entry
 as each one lands.
