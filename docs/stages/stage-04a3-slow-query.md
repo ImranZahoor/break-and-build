@@ -49,7 +49,10 @@ takes down work that had nothing to do with the slow query.
 many milliseconds, Postgres cancels it itself and returns an error to
 the client. The connection is still perfectly usable afterward; it goes
 straight back to the pool instead of staying checked out for however
-much longer the query would otherwise have taken.
+much longer the query would otherwise have taken. This bound applies
+per statement: a transaction that runs several statements is bounded
+on each one individually, not on the transaction as a whole or on how
+long the connection has been checked out.
 
 The tradeoff is right there in what it does: it does not make the slow
 query fast, it kills it. The one request behind that query gets an
