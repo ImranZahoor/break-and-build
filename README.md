@@ -112,7 +112,7 @@ uv run pytest -q
     up -d db redis minio app1 app2 nginx
   ```
   which serves the load-balanced app at `http://localhost:8088`.
-- **Stage 04a, read replicas** (current): a streaming Postgres read
+- **Stage 04a, read replicas**: a streaming Postgres read
   replica (`db-replica`, host port 5443) alongside the primary, reads
   routed to the replica and writes always to the primary
   (`REPLICA_DATABASE_URL`, `src/echo/db.py`), plus a read-your-writes
@@ -131,6 +131,24 @@ uv run pytest -q
   ```
   docker compose up -d db db-replica app
   ```
+- **Stage 04a.3, slow queries and pool exhaustion** (current): a slow
+  query holds its connection for its whole duration, and enough
+  concurrent slow queries occupy every connection the app's pool has,
+  taking down requests that had nothing to do with the slow query along
+  with it (including ones that should have been instant). Reproduced
+  through the running app behind Toxiproxy and against a real table
+  lock, fixed by bounding how long Postgres lets a query run
+  (`DB_STATEMENT_TIMEOUT_MS`, `src/echo/config.py`/`src/echo/db.py`), so
+  a stuck query gets cancelled and its connection goes back to the pool
+  instead of staying checked out indefinitely. See
+  [`docs/stages/stage-04a3-slow-query.md`](docs/stages/stage-04a3-slow-query.md)
+  for why a slow query is a pool problem, the timeout's tradeoff (a
+  cancelled query is an error for that request), and the decision
+  rules, and
+  [`docs/stages/stage-04a3-findings.md`](docs/stages/stage-04a3-findings.md)
+  for the pool exhausted before and bounded after, with exact commands
+  and output. See "Fault injection with Toxiproxy" above for how to
+  route the app through the proxy for this demo.
 - **Later stages, the data tier**: caching, queues, and locking the
   Drops race for real.
 
