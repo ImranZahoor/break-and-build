@@ -50,6 +50,19 @@ class Settings(BaseSettings):
     s3_secret_key: str = "echo-media-secret"
     s3_region: str = "us-east-1"
 
+    # Cache-aside read-through layer (see cache.py), backed by the same
+    # Redis as sessions (`redis_url`). Off by default so behavior -- and
+    # every test written before this stage -- is unchanged; a load-bearing
+    # stage profile can set CACHE_ENABLED=true. cache_ttl_seconds bounds how
+    # long a cached value may be served before a miss forces a reload.
+    cache_enabled: bool = False
+    cache_ttl_seconds: int = Field(default=60, gt=0)
+    # How long a "not found" (e.g. a missing post id) is cached -- see
+    # cache.py's negative caching. Deliberately much shorter than
+    # cache_ttl_seconds: it bounds how long a request for a key that later
+    # becomes real could be denied from the cache instead of the database.
+    cache_negative_ttl_seconds: int = Field(default=5, gt=0)
+
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 

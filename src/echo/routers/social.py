@@ -14,6 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from echo.cache import Cache, get_cache, post_cache_key
 from echo.db import get_session
 from echo.models import Follow, Like, Post, User
 from echo.schemas import FeedPost
@@ -78,6 +79,7 @@ async def like_post(
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_session),
     store: SessionStore = Depends(get_session_store),
+    cache: Cache = Depends(get_cache),
 ) -> None:
     post = await db.get(Post, post_id)
     if post is None:
@@ -92,6 +94,13 @@ async def like_post(
         # (db.rollback() expires ORM attributes, so `liker_id` was captured
         # above rather than read off `user` again below.)
         await db.rollback()
+    else:
+        # The post's like_count (returned by GET /posts/{id}) just changed --
+        # drop the cached entry so the next read reflects it instead of a
+        # stale count (see cache.py). Only on the success path: the
+        # already-liked no-op above didn't change the count, so there's
+        # nothing to invalidate.
+        await cache.invalidate(post_cache_key(post_id))
 
     # Read-your-writes: the liker's next read of this post should see
     # their own like even if it hasn't reached a lagging replica yet
@@ -105,6 +114,7 @@ async def unlike_post(
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_session),
     store: SessionStore = Depends(get_session_store),
+    cache: Cache = Depends(get_cache),
 ) -> None:
     like = await db.get(Like, (user.id, post_id))
     if like is not None:
@@ -114,6 +124,9 @@ async def unlike_post(
         # reflect the removed like even if it hasn't reached a lagging
         # replica yet (see sessions.py).
         await store.mark_recent_write(user.id)
+        # The post's like_count just changed -- drop the cached entry (see
+        # cache.py) so the next read reflects it instead of a stale count.
+        await cache.invalidate(post_cache_key(post_id))
 
 
 def _feed_post(post: Post) -> FeedPost:
