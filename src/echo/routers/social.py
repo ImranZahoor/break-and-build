@@ -1,8 +1,13 @@
 """Follows, likes, and the feed.
 
-The feed is deliberately the naive fan-out-on-read query: a join over the
-follow graph run at request time. It is the stage-01 baseline; later
-modules trade it for fan-out-on-write or caching. Do not add either here.
+The feed was the naive fan-out-on-read query from stage 01 through
+stage-04b: a join over the follow graph run at request time. Stage-04c
+adds a pluggable fan-out-on-write alternative (queue.py, timeline.py,
+worker.py): `POST /posts` enqueues a job, a worker fans the post out to
+each current follower's precomputed Redis timeline, and `get_feed` below
+reads that timeline instead of running the join -- but only when
+`Settings.fanout_enabled` is on. Off (the default), `get_feed` is exactly
+the original read-time query, byte-for-byte.
 
 Likes use the same insert-then-catch-IntegrityError pattern as follows:
 the composite PK on `Like` (user_id, post_id) is what makes a repeat like
@@ -10,13 +15,16 @@ a no-op instead of a race between a check and an insert.
 """
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from redis.asyncio import Redis
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from echo.cache import Cache, get_cache, post_cache_key
+from echo.config import Settings, get_settings
 from echo.db import get_session
 from echo.models import Follow, Like, Post, User
+from echo.queue import get_fanout_redis
 from echo.schemas import FeedPost
 from echo.sessions import (
     SessionStore,
@@ -25,6 +33,7 @@ from echo.sessions import (
     get_session_store,
     get_user_aware_read_session,
 )
+from echo.timeline import read_timeline
 
 router = APIRouter()
 
@@ -134,14 +143,37 @@ def _feed_post(post: Post) -> FeedPost:
     return FeedPost(id=post.id, author_id=post.author_id, body=post.body, image_url=image_url)
 
 
+async def _timeline_feed(
+    db: AsyncSession, redis: Redis, user_id: int, limit: int, cursor: int | None
+) -> list[FeedPost]:
+    """Fan-out-on-write read path: the precomputed timeline already holds
+    this user's feed, newest post id first -- no join needed."""
+    post_ids = await read_timeline(redis, user_id, limit=limit, cursor=cursor)
+    if not post_ids:
+        return []
+
+    result = await db.execute(select(Post).where(Post.id.in_(post_ids)))
+    posts_by_id = {post.id: post for post in result.scalars().all()}
+    # `IN` does not preserve order; reorder by the timeline's own order,
+    # dropping any id whose post row is somehow gone.
+    return [_feed_post(posts_by_id[pid]) for pid in post_ids if pid in posts_by_id]
+
+
 @router.get("/feed", response_model=list[FeedPost])
 async def get_feed(
     limit: int = Query(default=20, ge=1, le=100),
     cursor: int | None = Query(default=None),
     user: User = Depends(current_user_read),
     db: AsyncSession = Depends(get_user_aware_read_session),
+    settings: Settings = Depends(get_settings),
+    fanout_redis: Redis | None = Depends(get_fanout_redis),
 ) -> list[FeedPost]:
+    if settings.fanout_enabled and fanout_redis is not None:
+        return await _timeline_feed(db, fanout_redis, user.id, limit, cursor)
+
     # Fan-out-on-read: join the follow graph against posts at request time.
+    # This is the only path when fanout is off (the default) -- unchanged
+    # from before this stage.
     stmt = (
         select(Post)
         .join(Follow, Follow.followee_id == Post.author_id)
