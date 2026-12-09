@@ -108,6 +108,8 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      redis:
+        condition: service_healthy
 
   # Toxiproxy sits in front of the primary Postgres so queries can have
   # latency or other faults injected on demand without touching app code
