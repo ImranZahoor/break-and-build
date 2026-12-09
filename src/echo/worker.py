@@ -8,7 +8,12 @@ process (see tests/test_fanout.py). `run_worker` is the actual entrypoint
 jobs abandoned by a crashed or failed previous attempt) and
 `queue.read_group` (reading new jobs), calling the handler on each and
 acking only on success -- see `_handle` and tests/test_queue.py for the
-at-least-once/idempotent behavior that gives.
+at-least-once/idempotent behavior that gives. `_handle` also bounds that
+retry loop: a message delivered more than `fanout_max_attempts` times
+(a poison message -- one whose handler will never succeed) is dead-lettered
+(`queue.dead_letter`) instead of retried again, so it stops occupying the
+front of the group's PEL and blocking later messages -- see
+tests/test_dlq.py.
 
 Fan-out is to the author's *current* followers only: `process_fanout_job`
 looks up `Follow` at the moment the job is processed, not at the moment the
@@ -38,7 +43,9 @@ from echo.queue import (
     FANOUT_STREAM,
     ack,
     claim_stale,
+    dead_letter,
     ensure_group,
+    get_delivery_count,
     read_group,
 )
 from echo.timeline import add_to_timeline
@@ -74,14 +81,41 @@ async def process_fanout_job(
 
 
 async def _handle(
-    db_session_factory, redis: Redis, message_id, payload: dict, max_len: int
+    db_session_factory,
+    redis: Redis,
+    message_id,
+    payload: dict,
+    max_len: int,
+    max_attempts: int = 5,
 ) -> None:
     """Run one job's handler and ack it -- but only on success. A message
     is acked after `process_fanout_job` returns normally; if it raises,
     the message is left exactly where it was (pending, unacked) for
     `claim_stale` to hand back out on a later pass. This is what makes
     delivery at-least-once instead of at-most-once: a failed or crashed
-    attempt never loses the job, it just leaves it for a retry."""
+    attempt never loses the job, it just leaves it for a retry.
+
+    That retry loop needs a floor: a poison message -- one whose handler
+    will never succeed -- would otherwise be retried forever, and (since
+    claim_stale reclaims in stream order) sit at the head of the group's
+    PEL blocking every later message from ever being reclaimed behind it.
+    So before running the handler at all, check how many times this
+    message has already been delivered (`get_delivery_count` -- counts
+    this delivery too); once that exceeds `max_attempts`, dead-letter it
+    (see `queue.dead_letter`) instead of giving it yet another attempt."""
+    delivery_count = await get_delivery_count(redis, FANOUT_STREAM, FANOUT_GROUP, message_id)
+    if delivery_count > max_attempts:
+        logger.error(
+            "fanout job exceeded max_attempts=%d (delivered %d times), "
+            "dead-lettering, payload=%r",
+            max_attempts, delivery_count, payload,
+        )
+        await dead_letter(
+            redis, FANOUT_STREAM, FANOUT_GROUP, message_id, payload,
+            reason=f"exceeded max_attempts={max_attempts}",
+        )
+        return
+
     async with db_session_factory() as db:
         try:
             await process_fanout_job(db, redis, payload, max_len)
@@ -122,7 +156,7 @@ async def run_worker(settings: Settings | None = None) -> None:
             for message_id, payload in reclaimed:
                 await _handle(
                     db_module.async_session_factory, redis, message_id, payload,
-                    settings.timeline_max_len,
+                    settings.timeline_max_len, settings.fanout_max_attempts,
                 )
 
             messages = await read_group(
@@ -131,7 +165,7 @@ async def run_worker(settings: Settings | None = None) -> None:
             for message_id, payload in messages:
                 await _handle(
                     db_module.async_session_factory, redis, message_id, payload,
-                    settings.timeline_max_len,
+                    settings.timeline_max_len, settings.fanout_max_attempts,
                 )
     finally:
         await redis.aclose()

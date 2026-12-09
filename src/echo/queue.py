@@ -120,6 +120,54 @@ async def claim_stale(
     return [(message_id, _decode_fields(fields)) for message_id, fields in entries]
 
 
+async def get_delivery_count(
+    client: Redis, stream: str, group: str, message_id: Any
+) -> int:
+    """How many times `message_id` has been delivered to a consumer in
+    `group` -- 1 after its first XREADGROUP delivery, incremented again by
+    every later XAUTOCLAIM reclaim. This is what lets `worker._handle`
+    tell a merely-slow-to-succeed message apart from a poison one: a
+    message whose handler always raises accumulates deliveries every time
+    claim_stale reclaims it, while one that eventually succeeds gets acked
+    (and leaves the PEL) long before that. 0 if the message isn't in the
+    group's PEL at all (already acked, or never existed)."""
+    entries = await client.xpending_range(
+        stream, group, min=message_id, max=message_id, count=1
+    )
+    if not entries:
+        return 0
+    return entries[0]["times_delivered"]
+
+
+def dead_letter_stream(stream: str) -> str:
+    """The dead-letter stream a poison message from `stream` is moved to."""
+    return f"{stream}:dead"
+
+
+async def dead_letter(
+    client: Redis,
+    stream: str,
+    group: str,
+    message_id: Any,
+    payload: dict[str, Any],
+    reason: str,
+) -> bytes:
+    """Move a poison message off `stream` for good: XADD `payload` plus
+    `reason` onto `dead_letter_stream(stream)`, then XACK `message_id` off
+    `stream`/`group` so it stops being redelivered. Acking is what matters
+    for head-of-line blocking: a message left pending in the PEL is what
+    claim_stale keeps handing back out (and, since claim_stale reclaims in
+    stream order, is what sits in front of every later message); acking it
+    frees that spot for good. Returns the dead-letter stream's new entry
+    id."""
+    entry_id = await client.xadd(
+        dead_letter_stream(stream),
+        {"data": json.dumps(payload), "reason": reason},
+    )
+    await client.xack(stream, group, message_id)
+    return entry_id
+
+
 def make_fanout_redis(settings: Settings) -> Redis | None:
     """Build the fanout redis client, or None when fanout is off.
 

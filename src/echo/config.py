@@ -82,6 +82,15 @@ class Settings(BaseSettings):
     # to retry. Long enough that a job still being actively worked isn't
     # double-processed by a second consumer picking it up prematurely.
     fanout_claim_idle_ms: int = Field(default=30_000, gt=0)
+    # How many times a fanout job may be delivered (one XREADGROUP delivery
+    # plus every later XAUTOCLAIM reclaim) before it is treated as a poison
+    # message -- one whose handler will never succeed -- and moved to the
+    # dead-letter stream instead of retried again (see queue.py's
+    # dead_letter/get_delivery_count and worker.py's _handle). Without this
+    # bound, a message whose handler always raises would be retried
+    # forever and, worse, sit at the head of the group's Pending Entries
+    # List blocking every later message from ever being reclaimed.
+    fanout_max_attempts: int = Field(default=5, gt=0)
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
