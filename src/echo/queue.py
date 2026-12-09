@@ -12,14 +12,16 @@ duplicating work: each pending entry is delivered to exactly one consumer
 in the group, and stays "pending" (undelivered-to-anyone-else, but not yet
 forgotten) until that consumer `XACK`s it. A worker that crashes after
 reading but before acking leaves the job claimable again instead of losing
-it silently -- recovering abandoned pending entries (`XCLAIM`/`XAUTOCLAIM`)
-is the natural next step but is out of scope here; this module only adds
-the read-then-ack shape the brief asks for.
+it silently -- `claim_stale` (`XAUTOCLAIM`) is the recovery half of that:
+it hands entries that have been pending longer than a min-idle-time back
+out to a (possibly different) consumer, so a crashed or failed attempt
+gets retried instead of sitting forgotten in the group's PEL forever.
 
-`enqueue`/`read_group`/`ack` take a `redis.asyncio.Redis` client explicitly
-rather than wrapping one in a class -- there is no "queue disabled" variant
-to abstract over the way cache.py's `NoOpCache` does: when fanout is off,
-callers simply never reach these functions at all (see posts.py/worker.py).
+`enqueue`/`read_group`/`ack`/`claim_stale` take a `redis.asyncio.Redis`
+client explicitly rather than wrapping one in a class -- there is no
+"queue disabled" variant to abstract over the way cache.py's `NoOpCache`
+does: when fanout is off, callers simply never reach these functions at
+all (see posts.py/worker.py).
 """
 
 import json
@@ -93,6 +95,29 @@ async def read_group(
 async def ack(client: Redis, stream: str, group: str, message_id: Any) -> None:
     """XACK a processed entry so it isn't redelivered to the group."""
     await client.xack(stream, group, message_id)
+
+
+async def claim_stale(
+    client: Redis,
+    stream: str,
+    group: str,
+    consumer: str,
+    *,
+    min_idle_ms: int,
+    count: int = 10,
+) -> list[tuple[Any, dict[str, Any]]]:
+    """XAUTOCLAIM entries that have sat in the group's Pending Entries List
+    -- delivered to some consumer, never acked -- for at least
+    `min_idle_ms`, reassigning them to `consumer`. This is the redelivery
+    path read_group alone can't provide: a worker that crashes (or whose
+    handler raises) after XREADGROUP but before XACK leaves its message
+    pending forever unless something claims it back. Returns
+    (message_id, payload) pairs exactly like `read_group` -- call the same
+    handler on them, then `ack` on success."""
+    _cursor, entries, _deleted = await client.xautoclaim(
+        stream, group, consumer, min_idle_time=min_idle_ms, start_id="0-0", count=count
+    )
+    return [(message_id, _decode_fields(fields)) for message_id, fields in entries]
 
 
 def make_fanout_redis(settings: Settings) -> Redis | None:

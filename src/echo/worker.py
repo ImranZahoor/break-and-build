@@ -4,8 +4,11 @@ timeline writes fan-out-on-write needs.
 `process_fanout_job` is the handler, factored out from the consume loop so
 tests can call it directly on one job instead of needing a live worker
 process (see tests/test_fanout.py). `run_worker` is the actual entrypoint
--- `python -m echo.worker` -- that loops `queue.read_group`, calls the
-handler, and acks.
+-- `python -m echo.worker` -- that loops `queue.claim_stale` (retrying
+jobs abandoned by a crashed or failed previous attempt) and
+`queue.read_group` (reading new jobs), calling the handler on each and
+acking only on success -- see `_handle` and tests/test_queue.py for the
+at-least-once/idempotent behavior that gives.
 
 Fan-out is to the author's *current* followers only: `process_fanout_job`
 looks up `Follow` at the moment the job is processed, not at the moment the
@@ -30,7 +33,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from echo import db as db_module
 from echo.config import Settings, get_settings
 from echo.models import Follow
-from echo.queue import FANOUT_GROUP, FANOUT_STREAM, ack, ensure_group, read_group
+from echo.queue import (
+    FANOUT_GROUP,
+    FANOUT_STREAM,
+    ack,
+    claim_stale,
+    ensure_group,
+    read_group,
+)
 from echo.timeline import add_to_timeline
 
 logger = logging.getLogger(__name__)
@@ -41,7 +51,14 @@ async def process_fanout_job(
 ) -> None:
     """Fan `payload["post_id"]` (authored by `payload["author_id"]`) out to
     every current follower's precomputed timeline. See module docstring for
-    why this is current followers only, not a historical backfill."""
+    why this is current followers only, not a historical backfill.
+
+    Idempotent: `add_to_timeline`'s `ZADD` of the same (follower, post_id)
+    pair is a no-op on a repeat call (same member, same score), and nothing
+    else here has a side effect. So re-running this on a message that was
+    redelivered after a crash or a failed attempt -- `run_worker`'s
+    at-least-once delivery guarantees exactly that can happen -- leaves
+    every follower's timeline exactly as if it had only run once."""
     post_id = payload["post_id"]
     author_id = payload["author_id"]
 
@@ -56,10 +73,32 @@ async def process_fanout_job(
         await add_to_timeline(redis, follower_id, post_id, post_id, max_len)
 
 
+async def _handle(
+    db_session_factory, redis: Redis, message_id, payload: dict, max_len: int
+) -> None:
+    """Run one job's handler and ack it -- but only on success. A message
+    is acked after `process_fanout_job` returns normally; if it raises,
+    the message is left exactly where it was (pending, unacked) for
+    `claim_stale` to hand back out on a later pass. This is what makes
+    delivery at-least-once instead of at-most-once: a failed or crashed
+    attempt never loses the job, it just leaves it for a retry."""
+    async with db_session_factory() as db:
+        try:
+            await process_fanout_job(db, redis, payload, max_len)
+        except Exception:
+            logger.exception("fanout job failed, payload=%r", payload)
+            return
+    await ack(redis, FANOUT_STREAM, FANOUT_GROUP, message_id)
+
+
 async def run_worker(settings: Settings | None = None) -> None:
     """The long-running consume loop: `python -m echo.worker`'s entrypoint.
-    Reads jobs off `FANOUT_STREAM` in `FANOUT_GROUP`, applies them, and acks
-    -- forever, until cancelled."""
+    Each pass does two things: `claim_stale` reclaims any job that has sat
+    unacked in the group's PEL for longer than `fanout_claim_idle_ms` --
+    the previous attempt's consumer crashed, or its handler raised -- and
+    hands it to this consumer for a retry; `read_group` then reads any
+    never-delivered jobs. Both are handled and acked the same way (only on
+    success -- see `_handle`), forever, until cancelled."""
     settings = settings or get_settings()
     redis = Redis.from_url(settings.redis_url)
     # Distinct per process, so multiple worker containers (e.g. scaled
@@ -72,19 +111,28 @@ async def run_worker(settings: Settings | None = None) -> None:
 
     try:
         while True:
+            reclaimed = await claim_stale(
+                redis,
+                FANOUT_STREAM,
+                FANOUT_GROUP,
+                consumer_name,
+                min_idle_ms=settings.fanout_claim_idle_ms,
+                count=10,
+            )
+            for message_id, payload in reclaimed:
+                await _handle(
+                    db_module.async_session_factory, redis, message_id, payload,
+                    settings.timeline_max_len,
+                )
+
             messages = await read_group(
                 redis, FANOUT_STREAM, FANOUT_GROUP, consumer_name, count=10, block_ms=1000
             )
             for message_id, payload in messages:
-                async with db_module.async_session_factory() as db:
-                    try:
-                        await process_fanout_job(
-                            db, redis, payload, settings.timeline_max_len
-                        )
-                    except Exception:
-                        logger.exception("fanout job failed, payload=%r", payload)
-                        continue
-                await ack(redis, FANOUT_STREAM, FANOUT_GROUP, message_id)
+                await _handle(
+                    db_module.async_session_factory, redis, message_id, payload,
+                    settings.timeline_max_len,
+                )
     finally:
         await redis.aclose()
 

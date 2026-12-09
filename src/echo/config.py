@@ -75,6 +75,13 @@ class Settings(BaseSettings):
     # most recent timeline_max_len posts are kept, older entries are
     # trimmed on every write (see timeline.py's add_to_timeline).
     timeline_max_len: int = Field(default=800, gt=0)
+    # How long (ms) a fanout job may sit read-but-unacked in the consumer
+    # group's Pending Entries List before run_worker's reclaim pass
+    # (queue.claim_stale, XAUTOCLAIM) treats it as abandoned -- crashed
+    # worker or a handler that raised -- and hands it to another consumer
+    # to retry. Long enough that a job still being actively worked isn't
+    # double-processed by a second consumer picking it up prematurely.
+    fanout_claim_idle_ms: int = Field(default=30_000, gt=0)
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
