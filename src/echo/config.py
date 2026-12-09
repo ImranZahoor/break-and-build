@@ -20,6 +20,13 @@ class Settings(BaseSettings):
     db_pool_size: int = Field(default=5, gt=0)
     db_max_overflow: int = Field(default=10, ge=0)
     db_pool_timeout: int = Field(default=30, gt=0)
+    # Postgres statement_timeout in milliseconds, applied to connections on
+    # both the primary and read engines. 0 (the default) means no timeout --
+    # existing behavior is unchanged. Non-zero bounds how long a query may
+    # run before Postgres cancels it and returns the connection to the pool,
+    # so one slow query can't hold a connection (and starve the pool) for
+    # its whole duration.
+    db_statement_timeout_ms: int = Field(default=0, ge=0)
 
     # Session backend: "memory" is the stage-01 in-process dict, used by
     # default so the horizontal break stays reproducible for teaching.

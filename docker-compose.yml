@@ -70,6 +70,7 @@ services:
       DB_POOL_SIZE: ${DB_POOL_SIZE:-5}
       DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-10}
       DB_POOL_TIMEOUT: ${DB_POOL_TIMEOUT:-30}
+      DB_STATEMENT_TIMEOUT_MS: ${DB_STATEMENT_TIMEOUT_MS:-0}
     cpus: ${APP_CPUS:-1}
     mem_limit: ${APP_MEMORY:-512m}
     ports:
@@ -78,6 +79,27 @@ services:
       db:
         condition: service_healthy
       db-replica:
+        condition: service_healthy
+
+  # Toxiproxy sits in front of the primary Postgres so queries can have
+  # latency or other faults injected on demand without touching app code
+  # or the database itself. The proxy config below is loaded once at
+  # container start and starts with the toxic list empty (plain passthrough
+  # to db:5432); add/remove toxics at runtime through the admin API on
+  # 8474 (see docs/stages/stage-04a3-slow-query.md). The default app run
+  # above stays direct to `db` -- point DATABASE_URL at
+  # `toxiproxy:5432` (in compose) or `localhost:5444` (from the host)
+  # only for a fault-injection demo.
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.9.0
+    command: ["-host=0.0.0.0", "-config=/config/toxiproxy.json"]
+    volumes:
+      - ./ops/toxiproxy/toxiproxy.json:/config/toxiproxy.json:ro
+    ports:
+      - "8474:8474"
+      - "5444:5432"
+    depends_on:
+      db:
         condition: service_healthy
 
   prometheus:

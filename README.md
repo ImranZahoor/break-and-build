@@ -32,7 +32,38 @@ Grafana at `http://localhost:3002`, Prometheus at
 `http://localhost:9090`, and Locust at `http://localhost:8089`. The
 Postgres primary is published on `localhost:5442` and its streaming
 read replica on `localhost:5443` (same `echo`/`echo` credentials,
-read-only; the app does not read from it yet).
+read-only; the app does not read from it yet). A Toxiproxy instance
+sits in front of the primary for fault-injection demos: admin API on
+`localhost:8474`, proxied Postgres listener on `localhost:5444`. The
+app is not routed through it by default; see "Fault injection with
+Toxiproxy" below.
+
+### Fault injection with Toxiproxy
+
+[Toxiproxy](https://github.com/Shopify/toxiproxy) is a TCP proxy that
+injects faults (latency, timeouts, connection resets) between the app
+and Postgres on demand, without touching app code. The `toxiproxy`
+compose service proxies the primary (`db:5432`) under the name
+`echo-db`, defined in `ops/toxiproxy/toxiproxy.json`, and starts with
+no toxics, so traffic passes through unmodified until you add one.
+
+To route the app through the proxy instead of straight to `db`, set
+`DATABASE_URL` on the `app` service (compose) to
+`postgresql+asyncpg://echo:echo@toxiproxy:5432/echo`, or
+`postgresql+asyncpg://echo:echo@localhost:5444/echo` for a local
+non-docker run. The default `DATABASE_URL` is unchanged and stays
+direct to `db`.
+
+Add and remove a latency toxic through the admin API
+(`localhost:8474` from the host, `toxiproxy:8474` from another
+compose service):
+
+```
+curl -s -X POST http://localhost:8474/proxies/echo-db/toxics \
+  -d '{"name": "slow-query", "type": "latency", "attributes": {"latency": 1000}}'
+
+curl -s -X DELETE http://localhost:8474/proxies/echo-db/toxics/slow-query
+```
 
 For running tests or the app outside Docker, copy `.env.example` to
 `.env` (it already points at the Postgres port Docker Compose
@@ -81,7 +112,7 @@ uv run pytest -q
     up -d db redis minio app1 app2 nginx
   ```
   which serves the load-balanced app at `http://localhost:8088`.
-- **Stage 04a, read replicas** (current): a streaming Postgres read
+- **Stage 04a, read replicas**: a streaming Postgres read
   replica (`db-replica`, host port 5443) alongside the primary, reads
   routed to the replica and writes always to the primary
   (`REPLICA_DATABASE_URL`, `src/echo/db.py`), plus a read-your-writes
@@ -100,6 +131,24 @@ uv run pytest -q
   ```
   docker compose up -d db db-replica app
   ```
+- **Stage 04a.3, slow queries and pool exhaustion** (current): a slow
+  query holds its connection for its whole duration, and enough
+  concurrent slow queries occupy every connection the app's pool has,
+  taking down requests that had nothing to do with the slow query along
+  with it (including ones that should have been instant). Reproduced
+  through the running app behind Toxiproxy and against a real table
+  lock, fixed by bounding how long Postgres lets a query run
+  (`DB_STATEMENT_TIMEOUT_MS`, `src/echo/config.py`/`src/echo/db.py`), so
+  a stuck query gets cancelled and its connection goes back to the pool
+  instead of staying checked out indefinitely. See
+  [`docs/stages/stage-04a3-slow-query.md`](docs/stages/stage-04a3-slow-query.md)
+  for why a slow query is a pool problem, the timeout's tradeoff (a
+  cancelled query is an error for that request), and the decision
+  rules, and
+  [`docs/stages/stage-04a3-findings.md`](docs/stages/stage-04a3-findings.md)
+  for the pool exhausted before and bounded after, with exact commands
+  and output. See "Fault injection with Toxiproxy" above for how to
+  route the app through the proxy for this demo.
 - **Later stages, the data tier**: caching, queues, and locking the
   Drops race for real.
 

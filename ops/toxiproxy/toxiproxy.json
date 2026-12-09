@@ -1,0 +1,8 @@
+[
+  {
+    "name": "echo-db",
+    "listen": "0.0.0.0:5432",
+    "upstream": "db:5432",
+    "enabled": true
+  }
+]

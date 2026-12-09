@@ -27,6 +27,23 @@ class Base(DeclarativeBase):
     pass
 
 
+def _connect_args(settings: Settings) -> dict:
+    """asyncpg connect_args applying Settings.db_statement_timeout_ms.
+
+    0 (the default) means no timeout -- no connect_args at all, so engines
+    built with the default settings are byte-for-byte what they were before
+    this existed. Non-zero sets Postgres's per-connection statement_timeout
+    (asyncpg server_settings takes it as a string, in milliseconds).
+    """
+    if settings.db_statement_timeout_ms == 0:
+        return {}
+    return {
+        "server_settings": {
+            "statement_timeout": str(settings.db_statement_timeout_ms)
+        }
+    }
+
+
 def build_engine(settings: Settings) -> AsyncEngine:
     """Construct the async engine, threading pool settings from `settings`."""
     return create_async_engine(
@@ -35,6 +52,7 @@ def build_engine(settings: Settings) -> AsyncEngine:
         pool_size=settings.db_pool_size,
         max_overflow=settings.db_max_overflow,
         pool_timeout=settings.db_pool_timeout,
+        connect_args=_connect_args(settings),
     )
 
 
@@ -54,6 +72,7 @@ def build_read_engine(settings: Settings, primary_engine: AsyncEngine) -> AsyncE
         pool_size=settings.db_pool_size,
         max_overflow=settings.db_max_overflow,
         pool_timeout=settings.db_pool_timeout,
+        connect_args=_connect_args(settings),
     )
 
 

@@ -76,3 +76,8 @@ def test_invalid_max_overflow_rejected():
 def test_invalid_pool_timeout_rejected():
     with pytest.raises(ValidationError):
         Settings(database_url=settings.database_url, db_pool_timeout=0)
+
+
+def test_invalid_statement_timeout_ms_rejected():
+    with pytest.raises(ValidationError):
+        Settings(database_url=settings.database_url, db_statement_timeout_ms=-1)
