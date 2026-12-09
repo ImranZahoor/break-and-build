@@ -15,6 +15,14 @@ retry loop: a message delivered more than `fanout_max_attempts` times
 front of the group's PEL and blocking later messages -- see
 tests/test_dlq.py.
 
+`run_worker` also relays the transactional outbox (`relay_outbox`) every
+pass, before claiming/reading: `posts.py`'s create_post writes a fanout
+event into the `outbox` table in the same transaction as the post instead
+of enqueueing to Redis directly, so the two can never drift (one
+committed, the other not) the way two separate operations could --
+`relay_outbox` is what actually gets those rows onto the stream, publishing
+each unsent row and marking it sent. See tests/test_outbox.py.
+
 Fan-out is to the author's *current* followers only: `process_fanout_job`
 looks up `Follow` at the moment the job is processed, not at the moment the
 post was created. A user who follows the author *after* the post was
@@ -30,6 +38,7 @@ import asyncio
 import logging
 import os
 import socket
+from datetime import UTC, datetime
 
 from redis.asyncio import Redis
 from sqlalchemy import select
@@ -37,13 +46,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from echo import db as db_module
 from echo.config import Settings, get_settings
-from echo.models import Follow
+from echo.models import Follow, Outbox
 from echo.queue import (
     FANOUT_GROUP,
     FANOUT_STREAM,
     ack,
     claim_stale,
     dead_letter,
+    enqueue,
     ensure_group,
     get_delivery_count,
     read_group,
@@ -78,6 +88,33 @@ async def process_fanout_job(
     # for why (monotonic, no float/tie headaches with created_at).
     for follower_id in follower_ids:
         await add_to_timeline(redis, follower_id, post_id, post_id, max_len)
+
+
+async def relay_outbox(db: AsyncSession, redis: Redis, batch_size: int = 100) -> int:
+    """The outbox relay (see models.py's Outbox, posts.py's create_post):
+    publish every unsent (`sent_at IS NULL`) outbox row to its `topic`
+    stream via `queue.enqueue`, oldest first, then mark it sent. Returns
+    how many rows were relayed.
+
+    Publishes *then* marks sent, not the other way around: if this
+    process dies between the XADD and the `sent_at` update, the row is
+    still unsent and a later pass republishes it -- a harmless duplicate,
+    since the fanout consumer (`process_fanout_job`) is already
+    idempotent to redelivery. Marking sent first and crashing before the
+    publish would instead lose the event outright, which is exactly what
+    the outbox exists to prevent. So this gives each row *at least once*
+    delivery to the stream, not exactly once -- and in a normal run
+    (no crash mid-row), each unsent row is published exactly once and
+    never picked up again, since the next pass's query excludes it."""
+    result = await db.execute(
+        select(Outbox).where(Outbox.sent_at.is_(None)).order_by(Outbox.id).limit(batch_size)
+    )
+    rows = result.scalars().all()
+    for row in rows:
+        await enqueue(redis, row.topic, row.payload)
+        row.sent_at = datetime.now(UTC).replace(tzinfo=None)
+        await db.commit()
+    return len(rows)
 
 
 async def _handle(
@@ -127,12 +164,15 @@ async def _handle(
 
 async def run_worker(settings: Settings | None = None) -> None:
     """The long-running consume loop: `python -m echo.worker`'s entrypoint.
-    Each pass does two things: `claim_stale` reclaims any job that has sat
-    unacked in the group's PEL for longer than `fanout_claim_idle_ms` --
-    the previous attempt's consumer crashed, or its handler raised -- and
-    hands it to this consumer for a retry; `read_group` then reads any
-    never-delivered jobs. Both are handled and acked the same way (only on
-    success -- see `_handle`), forever, until cancelled."""
+    Each pass does three things: `relay_outbox` first, publishing any
+    outbox rows posts.py's create_post wrote in the same transaction as a
+    post but hasn't yet reached the stream (see relay_outbox's docstring);
+    then `claim_stale` reclaims any job that has sat unacked in the
+    group's PEL for longer than `fanout_claim_idle_ms` -- the previous
+    attempt's consumer crashed, or its handler raised -- and hands it to
+    this consumer for a retry; `read_group` then reads any never-delivered
+    jobs (including ones the relay pass just published). All three run
+    every pass, forever, until cancelled."""
     settings = settings or get_settings()
     redis = Redis.from_url(settings.redis_url)
     # Distinct per process, so multiple worker containers (e.g. scaled
@@ -145,6 +185,9 @@ async def run_worker(settings: Settings | None = None) -> None:
 
     try:
         while True:
+            async with db_module.async_session_factory() as db:
+                await relay_outbox(db, redis)
+
             reclaimed = await claim_stale(
                 redis,
                 FANOUT_STREAM,

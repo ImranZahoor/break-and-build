@@ -19,16 +19,17 @@ import uuid
 import fakeredis
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 
 from echo.config import get_settings
 from echo.db import get_read_session, get_session
 from echo.main import create_app
 from echo.media import make_media_store
-from echo.models import Follow, Post, User
+from echo.models import Follow, Outbox, Post, User
 from echo.queue import FANOUT_GROUP, FANOUT_STREAM, enqueue, get_fanout_redis
 from echo.sessions import get_user_aware_read_session
 from echo.timeline import read_timeline, timeline_key
-from echo.worker import process_fanout_job
+from echo.worker import process_fanout_job, relay_outbox
 
 settings = get_settings()
 
@@ -158,12 +159,23 @@ async def test_feed_reads_timeline_when_fanout_enabled(as_fanout_user, db_sessio
 
 
 async def test_post_enqueues_fanout_job_when_enabled(as_fanout_user, db_session):
+    """`POST /posts` no longer XADDs the fanout job directly (see
+    test_outbox.py) -- it writes an outbox row in the same transaction as
+    the post, and a separate relay is what actually lands it on the
+    stream. This still pins that enabling fanout makes a post trigger the
+    fanout machinery end to end: an outbox row is written, and relaying
+    it puts exactly one job on the stream."""
     client, app = as_fanout_user
 
     r = await client.post("/posts", data={"body": "enqueue me"})
     assert r.status_code == 201
 
+    result = await db_session.execute(select(Outbox).where(Outbox.sent_at.is_(None)))
+    assert len(result.scalars().all()) == 1
+
     redis = app.state.fanout_redis
+    await relay_outbox(db_session, redis)
+
     # The job landed on the fanout stream, ready for a worker to pick up.
     entries = await redis.xrange(FANOUT_STREAM)
     assert len(entries) == 1

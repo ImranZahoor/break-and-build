@@ -8,7 +8,7 @@ is what makes follows/likes/claims idempotent.
 
 from datetime import datetime
 
-from sqlalchemy import ForeignKey, String, func
+from sqlalchemy import ForeignKey, JSON, String, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from echo.db import Base
@@ -65,3 +65,23 @@ class DropClaim(Base):
     drop_id: Mapped[int] = mapped_column(ForeignKey("drops.id"), primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
+class Outbox(Base):
+    """The transactional outbox (see posts.py's create_post and
+    worker.py's relay_outbox): a row here is written in the same
+    transaction as whatever database change it describes, so the two
+    commit or roll back together instead of drifting apart the way a
+    direct-to-Redis write alongside a separate database commit could.
+    `sent_at` is NULL until `relay_outbox` has published the row to
+    `topic` (reusing queue.enqueue) and marked it sent; a row with
+    `sent_at` set is never republished in a normal run.
+    """
+
+    __tablename__ = "outbox"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    topic: Mapped[str] = mapped_column(String(255))
+    payload: Mapped[dict] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    sent_at: Mapped[datetime | None] = mapped_column(index=True)

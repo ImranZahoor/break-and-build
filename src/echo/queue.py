@@ -4,7 +4,12 @@ client library and `redis_url` wiring sessions.py/cache.py already use.
 Stage-04b (caching) removed slow reads from the request path; this stage
 removes slow *writes* the same way: `POST /posts` enqueues a fanout job
 instead of doing the fanout itself inline, and a separate worker process
-(worker.py) does the actual work.
+(worker.py) does the actual work. `POST /posts` itself never calls
+`enqueue` directly though -- see models.py's `Outbox` and worker.py's
+`relay_outbox`: it writes the job into the outbox table in the same
+transaction as the post, and the relay is what actually XADDs it onto
+the stream, so the database write and the queue write can never drift
+apart the way two independent operations could.
 
 A Redis stream is an append-only log (`XADD`). A consumer group (`XGROUP
 CREATE` / `XREADGROUP`) lets one or more workers share a stream without
@@ -20,8 +25,8 @@ gets retried instead of sitting forgotten in the group's PEL forever.
 `enqueue`/`read_group`/`ack`/`claim_stale` take a `redis.asyncio.Redis`
 client explicitly rather than wrapping one in a class -- there is no
 "queue disabled" variant to abstract over the way cache.py's `NoOpCache`
-does: when fanout is off, callers simply never reach these functions at
-all (see posts.py/worker.py).
+does: when fanout is off, no outbox row is ever written and worker.py's
+relay never has anything to call `enqueue` with (see posts.py/worker.py).
 """
 
 import json

@@ -11,7 +11,6 @@ disk) or arbitrary objects outside the intended prefix (s3).
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from fastapi.responses import StreamingResponse
-from redis.asyncio import Redis
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,8 +18,8 @@ from echo.cache import Cache, NotFound, get_cache, post_cache_key
 from echo.config import Settings, get_settings
 from echo.db import get_session
 from echo.media import MediaStore, get_media_store, guess_media_type, safe_key, save_upload
-from echo.models import Like, Post, User
-from echo.queue import FANOUT_STREAM, enqueue, get_fanout_redis
+from echo.models import Like, Outbox, Post, User
+from echo.queue import FANOUT_STREAM
 from echo.schemas import PostPublic
 from echo.sessions import (
     SessionStore,
@@ -52,34 +51,45 @@ async def create_post(
     settings: Settings = Depends(get_settings),
     store: MediaStore = Depends(get_media_store),
     session_store: SessionStore = Depends(get_session_store),
-    fanout_redis: Redis | None = Depends(get_fanout_redis),
 ) -> PostPublic:
     image_path = await save_upload(image, settings, store) if image is not None else None
 
     post = Post(author_id=user.id, body=body, image_path=image_path)
     db.add(post)
+    # Flush (not commit) to assign post.id/created_at -- the outbox row
+    # below needs post.id, and must land in the SAME transaction as the
+    # post itself (see models.py's Outbox, worker.py's relay_outbox):
+    # writing the fanout event straight to Redis here, as a second
+    # operation after the post's own commit, is exactly the dual-write
+    # this outbox avoids -- a crash between the two would leave the post
+    # committed with no fanout event, or vice versa.
+    await db.flush()
+
+    # Fan-out-on-write, pluggable and off by default (see queue.py,
+    # timeline.py, worker.py): instead of enqueueing a job directly, write
+    # it into the outbox in this same transaction. A separate relay
+    # (worker.relay_outbox) publishes unsent outbox rows to the stream
+    # once this transaction has actually committed. Off (the default),
+    # no outbox row is written and GET /feed stays the stage-01
+    # read-time join -- unchanged.
+    if settings.fanout_enabled:
+        db.add(
+            Outbox(
+                topic=FANOUT_STREAM,
+                payload={
+                    "post_id": post.id,
+                    "author_id": user.id,
+                    "created_at": post.created_at.isoformat(),
+                },
+            )
+        )
+
     await db.commit()
     await db.refresh(post)
 
     # Read-your-writes: the author's next read should see this post even
     # if it hasn't reached a lagging replica yet (see sessions.py).
     await session_store.mark_recent_write(user.id)
-
-    # Fan-out-on-write, pluggable and off by default (see queue.py,
-    # timeline.py, worker.py): after the post has committed, enqueue a job
-    # for the worker to push it into each current follower's precomputed
-    # timeline. Off (fanout_redis is None), this is a no-op and GET /feed
-    # stays the stage-01 read-time join -- unchanged.
-    if settings.fanout_enabled and fanout_redis is not None:
-        await enqueue(
-            fanout_redis,
-            FANOUT_STREAM,
-            {
-                "post_id": post.id,
-                "author_id": user.id,
-                "created_at": post.created_at.isoformat(),
-            },
-        )
 
     # A just-created post can't have any likes yet.
     return _post_public(post, like_count=0)
