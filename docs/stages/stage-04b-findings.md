@@ -170,7 +170,7 @@ LOG:  statement: ROLLBACK;
 
 One `BEGIN`, one post lookup, one like-count query, one `ROLLBACK` -- for
 the entire 20-request burst landing on a just-expired hot key. This app
-never had a "naive" code path to compare against (`RedisCache` always
+never had a naive code path to compare against (`RedisCache` always
 has the lock; there was never a toggle to turn it off in production
 code), so the before/after contrast that matters -- what a stampede looks
 like with and without single-flight -- lives in the cache-layer run

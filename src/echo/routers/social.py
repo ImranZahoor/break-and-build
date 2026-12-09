@@ -94,16 +94,18 @@ async def like_post(
         # (db.rollback() expires ORM attributes, so `liker_id` was captured
         # above rather than read off `user` again below.)
         await db.rollback()
+    else:
+        # The post's like_count (returned by GET /posts/{id}) just changed --
+        # drop the cached entry so the next read reflects it instead of a
+        # stale count (see cache.py). Only on the success path: the
+        # already-liked no-op above didn't change the count, so there's
+        # nothing to invalidate.
+        await cache.invalidate(post_cache_key(post_id))
 
     # Read-your-writes: the liker's next read of this post should see
     # their own like even if it hasn't reached a lagging replica yet
     # (see sessions.py).
     await store.mark_recent_write(liker_id)
-
-    # The post's like_count (returned by GET /posts/{id}) just changed --
-    # drop the cached entry so the next read reflects it instead of a
-    # stale count (see cache.py).
-    await cache.invalidate(post_cache_key(post_id))
 
 
 @router.delete("/posts/{post_id}/like", status_code=status.HTTP_204_NO_CONTENT)
