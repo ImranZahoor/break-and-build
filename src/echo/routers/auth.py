@@ -9,13 +9,22 @@ from echo.db import get_session
 from echo.models import User
 from echo.schemas import UserCredentials, UserCreate, UserPublic
 from echo.security import DUMMY_PASSWORD_HASH, hash_password, verify_password
-from echo.sessions import SESSION_COOKIE_NAME, SessionStore, current_user, get_session_store
+from echo.sessions import (
+    SESSION_COOKIE_NAME,
+    SessionStore,
+    current_user_read,
+    get_session_store,
+)
 
 router = APIRouter()
 
 
 @router.post("/auth/signup", response_model=UserPublic, status_code=status.HTTP_201_CREATED)
-async def signup(payload: UserCreate, db: AsyncSession = Depends(get_session)) -> User:
+async def signup(
+    payload: UserCreate,
+    db: AsyncSession = Depends(get_session),
+    store: SessionStore = Depends(get_session_store),
+) -> User:
     user = User(username=payload.username, password_hash=hash_password(payload.password))
     db.add(user)
     try:
@@ -25,6 +34,11 @@ async def signup(payload: UserCreate, db: AsyncSession = Depends(get_session)) -
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT, detail="username already taken"
         )
+
+    # Read-your-writes: a just-created user's row might not have reached a
+    # lagging replica yet. Marking it here (in addition to login below)
+    # covers signup even before a session exists for it.
+    await store.mark_recent_write(user.id)
     return user
 
 
@@ -54,6 +68,11 @@ async def login(
 
     token = await store.create(user.id)
     response.set_cookie(SESSION_COOKIE_NAME, token, httponly=True, samesite="lax")
+
+    # Read-your-writes: the immediate auth lookup behind current_user_read
+    # (/me, /feed) must resolve against the primary, or a user who just
+    # signed up and logged in can get a false 401 from replica lag.
+    await store.mark_recent_write(user.id)
     return user
 
 
@@ -69,5 +88,5 @@ async def logout(
 
 
 @router.get("/me", response_model=UserPublic)
-async def me(user: User = Depends(current_user)) -> User:
+async def me(user: User = Depends(current_user_read)) -> User:
     return user

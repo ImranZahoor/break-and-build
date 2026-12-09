@@ -9,9 +9,10 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from echo.config import Settings, get_settings
-from echo.db import Base, get_session
+from echo.db import Base, get_read_session, get_session
 from echo.main import create_app
 from echo.media import make_media_store
+from echo.sessions import get_user_aware_read_session
 
 settings = get_settings()
 
@@ -61,9 +62,16 @@ async def db_session() -> AsyncIterator[AsyncSession]:
 async def client(db_session: AsyncSession, tmp_path) -> AsyncIterator[AsyncClient]:
     """An httpx.AsyncClient bound to the app via ASGI transport.
 
-    Overrides `get_session` (per-test db session) and `get_settings` (so
-    `media_dir` points at a per-test tmp dir -- the suite must never write
-    into the repo's real media directory).
+    Overrides `get_session`/`get_read_session`/`get_user_aware_read_session`
+    (all three to the same per-test db session, since tests have no second
+    database) and `get_settings` (so `media_dir` points at a per-test tmp
+    dir -- the suite must never write into the repo's real media directory).
+
+    `get_user_aware_read_session` (sessions.py's read-your-writes dependency)
+    must be overridden here too, or it would fall through to its real body
+    and bind to the module-level primary/replica engines -- the real
+    database, not this test's disposable schema -- for every route that
+    uses it (the feed, a post, /me).
     """
     app = create_app()
 
@@ -74,6 +82,8 @@ async def client(db_session: AsyncSession, tmp_path) -> AsyncIterator[AsyncClien
         return settings.model_copy(update={"media_dir": tmp_path})
 
     app.dependency_overrides[get_session] = _get_session_override
+    app.dependency_overrides[get_read_session] = _get_session_override
+    app.dependency_overrides[get_user_aware_read_session] = _get_session_override
     app.dependency_overrides[get_settings] = _get_settings_override
 
     # create_app() already built app.state.media_store from the real,

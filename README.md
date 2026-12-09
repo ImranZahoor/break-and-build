@@ -20,7 +20,8 @@ Install dependencies:
 uv sync
 ```
 
-Bring up the full stack (app, Postgres, Prometheus, Grafana, Locust):
+Bring up the full stack (app, Postgres primary and read replica,
+Prometheus, Grafana, Locust):
 
 ```
 docker compose up -d
@@ -28,7 +29,10 @@ docker compose up -d
 
 The app is at `http://localhost:8000` (`/healthz`, `/metrics`),
 Grafana at `http://localhost:3002`, Prometheus at
-`http://localhost:9090`, and Locust at `http://localhost:8089`.
+`http://localhost:9090`, and Locust at `http://localhost:8089`. The
+Postgres primary is published on `localhost:5442` and its streaming
+read replica on `localhost:5443` (same `echo`/`echo` credentials,
+read-only; the app does not read from it yet).
 
 For running tests or the app outside Docker, copy `.env.example` to
 `.env` (it already points at the Postgres port Docker Compose
@@ -57,7 +61,7 @@ uv run pytest -q
   [`docs/stages/stage-02-findings.md`](docs/stages/stage-02-findings.md)
   for the measured comparison: the stage-01 wall pushed back by tuning,
   and the new wall (app CPU, not the database) that appears behind it.
-- **Stage 03, horizontal scaling** (current): several copies of Echo
+- **Stage 03, horizontal scaling**: several copies of Echo
   behind an nginx load balancer, which immediately breaks the stage-01
   in-process session store and local-disk media (a logged-in user gets
   randomly logged out, uploaded images 404 about half the time) because
@@ -77,8 +81,27 @@ uv run pytest -q
     up -d db redis minio app1 app2 nginx
   ```
   which serves the load-balanced app at `http://localhost:8088`.
-- **Later stages, the data tier**: read replicas, caching, queues,
-  and locking the Drops race for real.
+- **Stage 04a, read replicas** (current): a streaming Postgres read
+  replica (`db-replica`, host port 5443) alongside the primary, reads
+  routed to the replica and writes always to the primary
+  (`REPLICA_DATABASE_URL`, `src/echo/db.py`), plus a read-your-writes
+  fix so a user's own fresh signup/login/post is never served stale by
+  a lagging replica. Demonstrated against the real replica: a post that
+  just committed on the primary is invisible to a different user's feed
+  read for as long as the replica is behind, while the author's own
+  immediate read of the same post is correct. See
+  [`docs/stages/stage-04a-replicas.md`](docs/stages/stage-04a-replicas.md)
+  for what a replica buys, the lag tradeoff, read-your-writes and its
+  known limits (only signup/login/post set the marker; follow/like do
+  not yet), and the decision rules, and
+  [`docs/stages/stage-04a-findings.md`](docs/stages/stage-04a-findings.md)
+  for the stale read shown before and after the fix, with exact
+  commands and output. Run it with:
+  ```
+  docker compose up -d db db-replica app
+  ```
+- **Later stages, the data tier**: caching, queues, and locking the
+  Drops race for real.
 
 Later stages aren't built yet; this README will grow a stage map entry
 as each one lands.

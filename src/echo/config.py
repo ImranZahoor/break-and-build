@@ -10,6 +10,11 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
     database_url: str
+    # Read-replica URL (see docker-compose.yml's "db-replica" service).
+    # None (the default) means "no replica" -- reads fall back to the
+    # primary, so single-database behavior is unchanged. Set this to route
+    # read-only endpoints at a streaming replica instead.
+    replica_database_url: str | None = None
     media_dir: Path = Path("media")
     max_upload_bytes: int = 5_000_000
     db_pool_size: int = Field(default=5, gt=0)

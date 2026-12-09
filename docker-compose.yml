@@ -5,13 +5,55 @@ services:
       POSTGRES_USER: echo
       POSTGRES_PASSWORD: echo
       POSTGRES_DB: echo
-    command: ["postgres", "-c", "max_connections=${DB_MAX_CONNECTIONS:-200}"]
+      REPLICATION_PASSWORD: echo_replica
+    command:
+      [
+        "postgres",
+        "-c", "max_connections=${DB_MAX_CONNECTIONS:-200}",
+        "-c", "wal_level=replica",
+        "-c", "max_wal_senders=10",
+        "-c", "max_replication_slots=10",
+        "-c", "wal_keep_size=256MB",
+      ]
     cpus: ${DB_CPUS:-1}
     mem_limit: ${DB_MEMORY:-512m}
     ports:
       - "5442:5432"
     volumes:
       - echo-db-data:/var/lib/postgresql/data
+      - ./ops/postgres/init-replication.sh:/docker-entrypoint-initdb.d/init-replication.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U echo -d echo"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Streaming read replica of `db`. Bootstraps itself with pg_basebackup
+  # against the primary on first boot (see ops/postgres/replica-entrypoint.sh),
+  # then follows the primary's WAL stream. Postgres standbys reject writes
+  # by construction, so this is read-only for free. Published on 5443 so
+  # it can be reached from the host. `app`'s REPLICA_DATABASE_URL points
+  # read-only routes at this service (see src/echo/db.py get_read_session).
+  db-replica:
+    image: postgres:16-alpine
+    environment:
+      PGDATA: /var/lib/postgresql/data/pgdata
+      PRIMARY_HOST: db
+      PRIMARY_PORT: "5432"
+      PRIMARY_MAX_CONNECTIONS: ${DB_MAX_CONNECTIONS:-200}
+      REPLICATION_USER: replicator
+      REPLICATION_PASSWORD: echo_replica
+    entrypoint: ["sh", "/scripts/replica-entrypoint.sh"]
+    cpus: ${DB_CPUS:-1}
+    mem_limit: ${DB_MEMORY:-512m}
+    ports:
+      - "5443:5432"
+    volumes:
+      - echo-db-replica-data:/var/lib/postgresql/data
+      - ./ops/postgres/replica-entrypoint.sh:/scripts/replica-entrypoint.sh:ro
+    depends_on:
+      db:
+        condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U echo -d echo"]
       interval: 5s
@@ -22,6 +64,7 @@ services:
     build: .
     environment:
       DATABASE_URL: postgresql+asyncpg://echo:echo@db:5432/echo
+      REPLICA_DATABASE_URL: postgresql+asyncpg://echo:echo@db-replica:5432/echo
       MEDIA_DIR: media
       MAX_UPLOAD_BYTES: "5000000"
       DB_POOL_SIZE: ${DB_POOL_SIZE:-5}
@@ -33,6 +76,8 @@ services:
       - "8000:8000"
     depends_on:
       db:
+        condition: service_healthy
+      db-replica:
         condition: service_healthy
 
   prometheus:
@@ -71,3 +116,4 @@ services:
 
 volumes:
   echo-db-data:
+  echo-db-replica-data:

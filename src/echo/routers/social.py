@@ -17,7 +17,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from echo.db import get_session
 from echo.models import Follow, Like, Post, User
 from echo.schemas import FeedPost
-from echo.sessions import current_user
+from echo.sessions import (
+    SessionStore,
+    current_user,
+    current_user_read,
+    get_session_store,
+    get_user_aware_read_session,
+)
 
 router = APIRouter()
 
@@ -27,17 +33,26 @@ async def follow_user(
     user_id: int,
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_session),
+    store: SessionStore = Depends(get_session_store),
 ) -> None:
     target = await db.get(User, user_id)
     if target is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="user not found")
 
-    db.add(Follow(follower_id=user.id, followee_id=user_id))
+    follower_id = user.id
+    db.add(Follow(follower_id=follower_id, followee_id=user_id))
     try:
         await db.commit()
     except IntegrityError:
         # Already following -- composite PK makes this idempotent, not an error.
+        # (db.rollback() expires ORM attributes, so `follower_id` was
+        # captured above rather than read off `user` again below.)
         await db.rollback()
+
+    # Read-your-writes: the follower's next feed read should see the new
+    # followee's posts even if the follow edge hasn't reached a lagging
+    # replica yet (see sessions.py).
+    await store.mark_recent_write(follower_id)
 
 
 @router.delete("/users/{user_id}/follow", status_code=status.HTTP_204_NO_CONTENT)
@@ -45,11 +60,16 @@ async def unfollow_user(
     user_id: int,
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_session),
+    store: SessionStore = Depends(get_session_store),
 ) -> None:
     follow = await db.get(Follow, (user.id, user_id))
     if follow is not None:
         await db.delete(follow)
         await db.commit()
+        # Read-your-writes: the follower's next feed read should reflect
+        # the removed follow edge even if it hasn't reached a lagging
+        # replica yet (see sessions.py).
+        await store.mark_recent_write(user.id)
 
 
 @router.post("/posts/{post_id}/like", status_code=status.HTTP_204_NO_CONTENT)
@@ -57,17 +77,26 @@ async def like_post(
     post_id: int,
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_session),
+    store: SessionStore = Depends(get_session_store),
 ) -> None:
     post = await db.get(Post, post_id)
     if post is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="post not found")
 
-    db.add(Like(user_id=user.id, post_id=post_id))
+    liker_id = user.id
+    db.add(Like(user_id=liker_id, post_id=post_id))
     try:
         await db.commit()
     except IntegrityError:
         # Already liked -- composite PK makes this idempotent, not an error.
+        # (db.rollback() expires ORM attributes, so `liker_id` was captured
+        # above rather than read off `user` again below.)
         await db.rollback()
+
+    # Read-your-writes: the liker's next read of this post should see
+    # their own like even if it hasn't reached a lagging replica yet
+    # (see sessions.py).
+    await store.mark_recent_write(liker_id)
 
 
 @router.delete("/posts/{post_id}/like", status_code=status.HTTP_204_NO_CONTENT)
@@ -75,11 +104,16 @@ async def unlike_post(
     post_id: int,
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_session),
+    store: SessionStore = Depends(get_session_store),
 ) -> None:
     like = await db.get(Like, (user.id, post_id))
     if like is not None:
         await db.delete(like)
         await db.commit()
+        # Read-your-writes: the unliker's next read of this post should
+        # reflect the removed like even if it hasn't reached a lagging
+        # replica yet (see sessions.py).
+        await store.mark_recent_write(user.id)
 
 
 def _feed_post(post: Post) -> FeedPost:
@@ -91,8 +125,8 @@ def _feed_post(post: Post) -> FeedPost:
 async def get_feed(
     limit: int = Query(default=20, ge=1, le=100),
     cursor: int | None = Query(default=None),
-    user: User = Depends(current_user),
-    db: AsyncSession = Depends(get_session),
+    user: User = Depends(current_user_read),
+    db: AsyncSession = Depends(get_user_aware_read_session),
 ) -> list[FeedPost]:
     # Fan-out-on-read: join the follow graph against posts at request time.
     stmt = (

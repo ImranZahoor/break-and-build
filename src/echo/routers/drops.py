@@ -18,7 +18,7 @@ all, and is fine to keep.
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from echo.db import get_session
+from echo.db import get_read_session, get_session
 from echo.models import Drop, DropClaim, User
 from echo.schemas import DropCreate, DropPublic
 from echo.sessions import current_user
@@ -40,7 +40,7 @@ async def create_drop(
 
 
 @router.get("/drops/{drop_id}", response_model=DropPublic)
-async def get_drop(drop_id: int, db: AsyncSession = Depends(get_session)) -> Drop:
+async def get_drop(drop_id: int, db: AsyncSession = Depends(get_read_session)) -> Drop:
     drop = await db.get(Drop, drop_id)
     if drop is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="drop not found")
