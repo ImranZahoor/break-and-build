@@ -3,6 +3,7 @@
 from fastapi import FastAPI
 from prometheus_fastapi_instrumentator import Instrumentator
 
+from echo.cache import make_cache
 from echo.config import get_settings
 from echo.media import make_media_store
 from echo.routers import auth, drops, posts, social
@@ -21,6 +22,12 @@ def create_app() -> FastAPI:
     # "local" (default, one per app instance) or "s3" (shared across
     # instances, the fix for horizontal scaling).
     app.state.media_store = make_media_store(get_settings())
+
+    # Read-through cache picked by settings.cache_enabled (see cache.py):
+    # off by default (NoOpCache, every read hits the database, so prior
+    # behavior is unchanged), or a Redis-backed cache-aside layer in front
+    # of the post read.
+    app.state.cache = make_cache(get_settings())
 
     app.include_router(auth.router)
     app.include_router(posts.router)
