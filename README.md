@@ -32,7 +32,38 @@ Grafana at `http://localhost:3002`, Prometheus at
 `http://localhost:9090`, and Locust at `http://localhost:8089`. The
 Postgres primary is published on `localhost:5442` and its streaming
 read replica on `localhost:5443` (same `echo`/`echo` credentials,
-read-only; the app does not read from it yet).
+read-only; the app does not read from it yet). A Toxiproxy instance
+sits in front of the primary for fault-injection demos: admin API on
+`localhost:8474`, proxied Postgres listener on `localhost:5444`. The
+app is not routed through it by default; see "Fault injection with
+Toxiproxy" below.
+
+### Fault injection with Toxiproxy
+
+[Toxiproxy](https://github.com/Shopify/toxiproxy) is a TCP proxy that
+injects faults (latency, timeouts, connection resets) between the app
+and Postgres on demand, without touching app code. The `toxiproxy`
+compose service proxies the primary (`db:5432`) under the name
+`echo-db`, defined in `ops/toxiproxy/toxiproxy.json`, and starts with
+no toxics, so traffic passes through unmodified until you add one.
+
+To route the app through the proxy instead of straight to `db`, set
+`DATABASE_URL` on the `app` service (compose) to
+`postgresql+asyncpg://echo:echo@toxiproxy:5432/echo`, or
+`postgresql+asyncpg://echo:echo@localhost:5444/echo` for a local
+non-docker run. The default `DATABASE_URL` is unchanged and stays
+direct to `db`.
+
+Add and remove a latency toxic through the admin API
+(`localhost:8474` from the host, `toxiproxy:8474` from another
+compose service):
+
+```
+curl -s -X POST http://localhost:8474/proxies/echo-db/toxics \
+  -d '{"name": "slow-query", "type": "latency", "attributes": {"latency": 1000}}'
+
+curl -s -X DELETE http://localhost:8474/proxies/echo-db/toxics/slow-query
+```
 
 For running tests or the app outside Docker, copy `.env.example` to
 `.env` (it already points at the Postgres port Docker Compose

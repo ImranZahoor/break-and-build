@@ -80,6 +80,27 @@ services:
       db-replica:
         condition: service_healthy
 
+  # Toxiproxy sits in front of the primary Postgres so queries can have
+  # latency or other faults injected on demand without touching app code
+  # or the database itself. The proxy config below is loaded once at
+  # container start and starts with the toxic list empty (plain passthrough
+  # to db:5432); add/remove toxics at runtime through the admin API on
+  # 8474 (see docs/stages/stage-04a3-slow-query.md). The default app run
+  # above stays direct to `db` -- point DATABASE_URL at
+  # `toxiproxy:5432` (in compose) or `localhost:5444` (from the host)
+  # only for a fault-injection demo.
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.9.0
+    command: ["-host=0.0.0.0", "-config=/config/toxiproxy.json"]
+    volumes:
+      - ./ops/toxiproxy/toxiproxy.json:/config/toxiproxy.json:ro
+    ports:
+      - "8474:8474"
+      - "5444:5432"
+    depends_on:
+      db:
+        condition: service_healthy
+
   prometheus:
     image: prom/prometheus:v2.55.1
     volumes:
