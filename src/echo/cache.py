@@ -20,8 +20,10 @@ Fail open: any Redis operation (get/set/delete) that raises is logged and
 swallowed. A cache outage must degrade to "every read hits the database"
 (the pre-cache behavior), never to a 500 -- the cache is an optimization
 layered on top of the database, not a dependency the request path can't
-function without. A loader's own exceptions (e.g. an HTTPException for a
-missing row) are not caught here and propagate normally.
+function without. A loader's own exceptions propagate normally and are not
+swallowed -- with one deliberate exception (see "Negative caching" below):
+`NotFound` is inspected so it can be cached, but it is always re-raised,
+never turned into a return value.
 
 Single-flight: a cold or just-expired hot key draws many concurrent
 requests at once. Without coordination, `get_or_set` runs the loader once
@@ -42,11 +44,35 @@ stage. The per-key lock dict also just grows for the process lifetime
 (never evicted) -- fine for a teaching stage with a bounded key space, but
 a production version would want to drop a key's lock once its waiters are
 done with it.
+
+Negative caching (cache penetration): a key that has no value -- a post id
+that doesn't exist -- is not a cache concern by default, since there's
+nothing to store; every request for it misses and falls through to the
+loader, which means the database sees every single request for a key that
+will *never* resolve. A loader signals "no value for this key" by raising
+`NotFound`. When a caller passes `negative_ttl`, a `NotFound` from the
+loader is itself cached (as a marker distinct from any real value -- see
+`_NEGATIVE_MARKER`) for that TTL, and `get_or_set` raises `NotFound` to the
+caller either way. The next call for the same key within `negative_ttl`
+sees the marker and raises `NotFound` again without running the loader at
+all, bounding the herd the same way single-flight bounds a positive miss.
+Without a `negative_ttl` (the default, `None`), a `NotFound` just
+propagates and is never cached -- existing callers are unaffected. The
+negative entry is bounded by its own (short) TTL and is removed by
+`invalidate` like any other key, so it can never permanently mask a value
+that becomes real later.
+
+TTL jitter (cache avalanche): every write -- positive or negative -- spreads
+its actual TTL by up to `_JITTER_FRACTION` (see `_jittered_ttl`) around the
+requested value, so a batch of entries set at the same moment (e.g. warming
+many keys together) don't all land on the exact same absolute expiry and
+then all miss, and hit the database, at the exact same instant.
 """
 
 import asyncio
 import json
 import logging
+import random
 from collections.abc import Awaitable, Callable
 from typing import Any, Protocol
 
@@ -59,11 +85,38 @@ logger = logging.getLogger(__name__)
 
 Loader = Callable[[], Awaitable[Any]]
 
+# Marker stored for a negatively-cached key. Real cached values are always
+# JSON objects (dicts, per the Cache protocol below); this is a JSON string,
+# so it can never be confused with -- or deserialize into -- a real value.
+_NEGATIVE_MARKER = "__echo_cache_not_found__"
+
+# Bounded +/- spread applied to every TTL on write (see _jittered_ttl).
+_JITTER_FRACTION = 0.1
+
+
+def _jittered_ttl(ttl: int) -> int:
+    """Spread `ttl` by up to +/- `_JITTER_FRACTION` of itself, so entries
+    written around the same time don't all expire at the same absolute
+    instant (cache avalanche). Bounded and always at least 1 second."""
+    spread = ttl * _JITTER_FRACTION
+    return max(1, round(ttl + random.uniform(-spread, spread)))
+
+
+class NotFound(Exception):
+    """Raised by a loader to signal "no value exists for this key" (e.g. a
+    missing database row). `get_or_set` re-raises this both on a fresh miss
+    and on a negative-cache hit, so callers always see the same exception
+    regardless of whether the database or the cache answered. Cache.py
+    stays protocol-agnostic -- translating this into an HTTP 404 (or
+    whatever else "not found" means) is the caller's job."""
+
 
 class Cache(Protocol):
     """Cache-aside interface. Values are JSON-serializable (dicts)."""
 
-    async def get_or_set(self, key: str, loader: Loader, ttl: int) -> Any: ...
+    async def get_or_set(
+        self, key: str, loader: Loader, ttl: int, *, negative_ttl: int | None = None
+    ) -> Any: ...
 
     async def invalidate(self, key: str) -> None: ...
 
@@ -71,7 +124,9 @@ class Cache(Protocol):
 class NoOpCache:
     """cache_enabled=False: always calls the loader, never touches Redis."""
 
-    async def get_or_set(self, key: str, loader: Loader, ttl: int) -> Any:
+    async def get_or_set(
+        self, key: str, loader: Loader, ttl: int, *, negative_ttl: int | None = None
+    ) -> Any:
         return await loader()
 
     async def invalidate(self, key: str) -> None:
@@ -108,8 +163,12 @@ class RedisCache:
             )
             return None
 
-    async def get_or_set(self, key: str, loader: Loader, ttl: int) -> Any:
+    async def get_or_set(
+        self, key: str, loader: Loader, ttl: int, *, negative_ttl: int | None = None
+    ) -> Any:
         cached = await self._read(key)
+        if cached == _NEGATIVE_MARKER:
+            raise NotFound()
         if cached is not None:
             return cached
 
@@ -119,19 +178,33 @@ class RedisCache:
         lock = self._locks.setdefault(key, asyncio.Lock())
         async with lock:
             # Re-check: whoever held the lock before us may have just
-            # populated the cache, in which case the loader need not run
-            # again.
+            # populated the cache (positively or negatively), in which
+            # case the loader need not run again.
             cached = await self._read(key)
+            if cached == _NEGATIVE_MARKER:
+                raise NotFound()
             if cached is not None:
                 return cached
 
-            # Loader exceptions (e.g. a 404 for a missing post) are not
-            # caught here -- only cache-backend failures are meant to fail
-            # open.
-            value = await loader()
+            # Loader exceptions other than NotFound (e.g. a database
+            # outage) are not caught here -- only cache-backend failures
+            # are meant to fail open.
+            try:
+                value = await loader()
+            except NotFound:
+                if negative_ttl is not None:
+                    try:
+                        await self._client.set(
+                            key,
+                            json.dumps(_NEGATIVE_MARKER),
+                            ex=_jittered_ttl(negative_ttl),
+                        )
+                    except Exception:
+                        logger.exception("cache negative write failed for key %r", key)
+                raise
 
             try:
-                await self._client.set(key, json.dumps(value), ex=ttl)
+                await self._client.set(key, json.dumps(value), ex=_jittered_ttl(ttl))
             except Exception:
                 logger.exception("cache write failed for key %r", key)
 

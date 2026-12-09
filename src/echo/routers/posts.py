@@ -14,7 +14,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from echo.cache import Cache, get_cache, post_cache_key
+from echo.cache import Cache, NotFound, get_cache, post_cache_key
 from echo.config import Settings, get_settings
 from echo.db import get_session
 from echo.media import MediaStore, get_media_store, guess_media_type, safe_key, save_upload
@@ -76,16 +76,31 @@ async def get_post(
     async def _load_post() -> dict:
         post = await db.get(Post, post_id)
         if post is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="post not found")
+            # Signals "no value for this key" to the cache layer -- see
+            # cache.py's NotFound and negative caching. Translated back to
+            # a 404 below, whether this came from a fresh database miss or
+            # a cached negative entry.
+            raise NotFound()
         return _post_public(post, like_count=await _like_count(db, post_id)).model_dump()
 
     # Read-through cache-aside: a warm key skips the database entirely; a
     # miss (or a disabled/failed cache -- see cache.py's fail-open design)
-    # falls back to `_load_post`, which is also where a missing post's 404
-    # is raised (so a 404 is never itself cached).
-    cached = await cache.get_or_set(
-        post_cache_key(post_id), _load_post, settings.cache_ttl_seconds
-    )
+    # falls back to `_load_post`. A missing post is cached too (negative
+    # caching, short TTL): repeated requests for the same missing id are
+    # served NotFound without hitting the database again, bounded by
+    # cache_negative_ttl_seconds so a key that later becomes real isn't
+    # masked for long.
+    try:
+        cached = await cache.get_or_set(
+            post_cache_key(post_id),
+            _load_post,
+            settings.cache_ttl_seconds,
+            negative_ttl=settings.cache_negative_ttl_seconds,
+        )
+    except NotFound:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="post not found"
+        ) from None
     return PostPublic(**cached)
 
 
