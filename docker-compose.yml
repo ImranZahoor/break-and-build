@@ -81,6 +81,34 @@ services:
       db-replica:
         condition: service_healthy
 
+  # Fanout worker (see src/echo/worker.py): consumes the fanout stream a
+  # post commit enqueues onto and pushes the post into each current
+  # follower's precomputed timeline (see queue.py/timeline.py). Behind the
+  # "fanout" profile, so it is NOT started by a plain `docker compose up
+  # -d` -- the default stack is unaffected whether or not this service
+  # even exists. It needs a `redis` service, which only
+  # docker-compose.horizontal.yml defines, so bring it up alongside that
+  # profile and its own "fanout" profile together, with FANOUT_ENABLED=true
+  # added to app1/app2's environment too (so POST /posts actually enqueues
+  # jobs for this worker to consume):
+  #
+  #   docker compose -f docker-compose.yml -f docker-compose.horizontal.yml \
+  #     --profile fanout up -d db redis app1 app2 nginx worker
+  worker:
+    build: .
+    profiles: ["fanout"]
+    command: ["python", "-m", "echo.worker"]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://echo:echo@db:5432/echo
+      REDIS_URL: redis://redis:6379/0
+      FANOUT_ENABLED: "true"
+      TIMELINE_MAX_LEN: ${TIMELINE_MAX_LEN:-800}
+    cpus: ${APP_CPUS:-1}
+    mem_limit: ${APP_MEMORY:-512m}
+    depends_on:
+      db:
+        condition: service_healthy
+
   # Toxiproxy sits in front of the primary Postgres so queries can have
   # latency or other faults injected on demand without touching app code
   # or the database itself. The proxy config below is loaded once at

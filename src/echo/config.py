@@ -63,6 +63,19 @@ class Settings(BaseSettings):
     # becomes real could be denied from the cache instead of the database.
     cache_negative_ttl_seconds: int = Field(default=5, gt=0)
 
+    # Fan-out-on-write for the feed (see queue.py/timeline.py/worker.py),
+    # on the same Redis as sessions/cache (`redis_url`). Off by default so
+    # `GET /feed` stays the stage-01 read-time join and -- as with
+    # cache_enabled -- every test written before this stage is unchanged.
+    # When on, `POST /posts` enqueues a fanout job instead of doing the
+    # work inline, and `GET /feed` reads the precomputed timeline a worker
+    # (worker.py) maintains instead of running the join.
+    fanout_enabled: bool = False
+    # Cap on each user's precomputed timeline (a Redis sorted set): the
+    # most recent timeline_max_len posts are kept, older entries are
+    # trimmed on every write (see timeline.py's add_to_timeline).
+    timeline_max_len: int = Field(default=800, gt=0)
+
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 
