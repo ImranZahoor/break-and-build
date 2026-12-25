@@ -6,6 +6,7 @@ from prometheus_fastapi_instrumentator import Instrumentator
 from echo.cache import make_cache
 from echo.config import get_settings
 from echo.media import make_media_store
+from echo.queue import make_fanout_redis
 from echo.routers import auth, drops, posts, social
 from echo.sessions import make_session_store
 
@@ -28,6 +29,12 @@ def create_app() -> FastAPI:
     # behavior is unchanged), or a Redis-backed cache-aside layer in front
     # of the post read.
     app.state.cache = make_cache(get_settings())
+
+    # Fanout redis client picked by settings.fanout_enabled (see queue.py):
+    # None by default (fanout off, GET /feed stays the read-time join), or
+    # a Redis client POST /posts enqueues onto and GET /feed reads a
+    # precomputed timeline from.
+    app.state.fanout_redis = make_fanout_redis(get_settings())
 
     app.include_router(auth.router)
     app.include_router(posts.router)

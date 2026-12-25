@@ -149,7 +149,7 @@ uv run pytest -q
   for the pool exhausted before and bounded after, with exact commands
   and output. See "Fault injection with Toxiproxy" above for how to
   route the app through the proxy for this demo.
-- **Stage 04b, caching** (current): a Redis-backed cache-aside
+- **Stage 04b, caching**: a Redis-backed cache-aside
   read-through layer in front of `GET /posts/{id}` (`CACHE_ENABLED`,
   `src/echo/cache.py`), off by default. Single-flight bounds a stampede
   on a hot key to one database call per key regardless of how many
@@ -170,8 +170,38 @@ uv run pytest -q
   horizontal profile's `redis` service, or a standalone container) --
   see `docs/stages/stage-04b-findings.md`'s "Setup" for the exact,
   reproducible local setup used for its demo.
-- **Later stages, the data tier**: queues and locking the Drops race for
-  real.
+- **Stage 04c, queues** (current): a Redis Streams queue and worker
+  (`FANOUT_ENABLED`, `src/echo/queue.py`, `src/echo/timeline.py`,
+  `src/echo/worker.py`) that moves fan-out off the request path: `POST
+  /posts` writes a fanout event to a transactional outbox in the same
+  transaction as the post instead of enqueueing directly, a relay
+  publishes unsent outbox rows, and the worker fans each post out to
+  every current follower's precomputed timeline, which `GET /feed`
+  reads instead of running the stage-01 join. The consumer is
+  idempotent and at-least-once (ack-after-success plus `XAUTOCLAIM`
+  reclaim of abandoned jobs), and a message that fails
+  `fanout_max_attempts` times is moved to a dead-letter stream instead
+  of blocking every later message behind it. See
+  [`docs/stages/stage-04c-queues.md`](docs/stages/stage-04c-queues.md)
+  for fan-out-on-write versus fan-out-on-read and the celebrity
+  problem, at-least-once delivery and why idempotency (not exact
+  ordering) is the achievable guarantee, the dead-letter queue and
+  head-of-line blocking, the dual-write problem and the transactional
+  outbox, the decision rules, and the known limits, and
+  [`docs/stages/stage-04c-findings.md`](docs/stages/stage-04c-findings.md)
+  for a post reaching a follower's precomputed timeline through a real
+  worker, a redelivered message not duplicating that timeline entry, a
+  poison message landing on the dead-letter stream while a good message
+  behind it still gets processed, and a post and its outbox event
+  committing together then being relayed once, with exact commands and
+  output. Off by default; turn it on with `FANOUT_ENABLED=true` and a
+  reachable `REDIS_URL`, the same way stage 04b's cache is turned on --
+  see `docs/stages/stage-04c-findings.md`'s "Setup" for the exact local
+  run used for its demo, and `docker-compose.yml`'s `worker` service
+  (behind the `fanout` profile, run alongside
+  `docker-compose.horizontal.yml` for its `redis` service) for the
+  dockerized path.
+- **Later stages, the data tier**: locking the Drops race for real.
 
 Later stages aren't built yet; this README will grow a stage map entry
 as each one lands.
