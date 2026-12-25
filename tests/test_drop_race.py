@@ -27,10 +27,12 @@ while the `drop_claims` table shows the real damage: two confirmed
 claims against one slot.
 """
 
+import asyncio
+
 import pytest
 from sqlalchemy import func, select
 
-from echo.drops_service import SoldOut, claim
+from echo.drops_service import AlreadyClaimed, ClaimError, SoldOut, claim
 from echo.models import Drop, DropClaim, User
 
 
@@ -86,3 +88,86 @@ async def test_naive_strategy_oversells_under_interleave(pg_schema):
         # broken check.
         with pytest.raises(SoldOut):
             await claim(verify, drop_id, user_c_id, "naive")
+
+
+@pytest.mark.parametrize("strategy", ["row_lock", "atomic"])
+async def test_concurrent_claims_never_oversell(pg_schema, strategy):
+    """10 distinct users race for 3 slots: exactly 3 win, 7 get SoldOut,
+    and the drop/claims end up consistent -- no oversell, no lost updates.
+
+    Each claimant gets its own session from `pg_schema` (a real separate
+    connection), so `asyncio.gather` genuinely races them against Postgres
+    rather than against each other's Python-level state.
+    """
+    maker = pg_schema
+
+    async with maker() as setup:
+        drop = Drop(title="hot drop", capacity=3)
+        setup.add(drop)
+        users = [User(username=f"racer_{i}", password_hash="x") for i in range(10)]
+        setup.add_all(users)
+        await setup.commit()
+        drop_id = drop.id
+        user_ids = [u.id for u in users]
+
+    async def attempt(user_id: int):
+        async with maker() as session:
+            try:
+                return await claim(session, drop_id, user_id, strategy)
+            except ClaimError as exc:
+                return exc
+
+    results = await asyncio.gather(*(attempt(uid) for uid in user_ids))
+
+    successes = [r for r in results if isinstance(r, Drop)]
+    sold_out = [r for r in results if isinstance(r, SoldOut)]
+    assert len(successes) == 3
+    assert len(sold_out) == 7
+
+    async with maker() as verify:
+        final = await verify.get(Drop, drop_id)
+        claim_count = await verify.scalar(
+            select(func.count()).select_from(DropClaim).where(DropClaim.drop_id == drop_id)
+        )
+        assert final.claimed_count == 3
+        assert claim_count == 3
+
+
+@pytest.mark.parametrize("strategy", ["row_lock", "atomic"])
+async def test_same_user_concurrent_double_claim(pg_schema, strategy):
+    """One user fires 4 concurrent claims on the same drop: exactly one
+    succeeds and the rest come back AlreadyClaimed -- never a second
+    DropClaim row, never a double increment. This pins that the atomic
+    path converts a DropClaim PK IntegrityError into AlreadyClaimed.
+    """
+    maker = pg_schema
+
+    async with maker() as setup:
+        drop = Drop(title="one fan", capacity=5)
+        user = User(username="eager_fan", password_hash="x")
+        setup.add_all([drop, user])
+        await setup.commit()
+        drop_id = drop.id
+        user_id = user.id
+
+    async def attempt():
+        async with maker() as session:
+            try:
+                return await claim(session, drop_id, user_id, strategy)
+            except ClaimError as exc:
+                return exc
+
+    results = await asyncio.gather(*(attempt() for _ in range(4)))
+
+    successes = [r for r in results if isinstance(r, Drop)]
+    already_claimed = [r for r in results if isinstance(r, AlreadyClaimed)]
+    assert len(successes) == 1
+    assert len(already_claimed) == 3
+
+    async with maker() as verify:
+        final = await verify.get(Drop, drop_id)
+        claim_count = await verify.scalar(
+            select(func.count()).select_from(DropClaim).where(DropClaim.drop_id == drop_id)
+        )
+        assert final.claimed_count == 1
+        assert claim_count == 1
