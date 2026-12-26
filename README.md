@@ -170,7 +170,7 @@ uv run pytest -q
   horizontal profile's `redis` service, or a standalone container) --
   see `docs/stages/stage-04b-findings.md`'s "Setup" for the exact,
   reproducible local setup used for its demo.
-- **Stage 04c, queues** (current): a Redis Streams queue and worker
+- **Stage 04c, queues**: a Redis Streams queue and worker
   (`FANOUT_ENABLED`, `src/echo/queue.py`, `src/echo/timeline.py`,
   `src/echo/worker.py`) that moves fan-out off the request path: `POST
   /posts` writes a fanout event to a transactional outbox in the same
@@ -201,7 +201,43 @@ uv run pytest -q
   (behind the `fanout` profile, run alongside
   `docker-compose.horizontal.yml` for its `redis` service) for the
   dockerized path.
-- **Later stages, the data tier**: locking the Drops race for real.
+- **Stage 04d, concurrency control** (current): the stage-01 Drops claim's
+  check-then-act race, finally fixed, and used as the live example for the
+  concurrency-control toolkit. `Settings.drop_claim_strategy`
+  (`naive`/`row_lock`/`atomic`) selects the claim implementation
+  (`src/echo/drops_service.py`); `naive` -- the original raced
+  check-then-act -- stays the default so the oversell break stays
+  reproducible for teaching and every pre-04d test is unchanged. `row_lock`
+  takes a `SELECT ... FOR UPDATE` on the drop row before checking capacity;
+  `atomic` skips the lock and lets a single conditional `UPDATE` do the
+  capacity check and increment atomically in the database. `lock_drops`
+  locks multiple drops in a consistent ascending-id order, which is what
+  keeps two transactions locking the same two rows from deadlocking (see
+  `tests/test_drop_deadlock.py`). A standalone Redis distributed lock with
+  a monotonic fencing token (`src/echo/locking.py`,
+  `drop_lock_enabled`, default off) demonstrates distributed locking and
+  the zombie-write problem in isolation; it is deliberately not wired into
+  the claim path, since a single transactional database is the right tool
+  for this particular invariant. See
+  [`docs/stages/stage-04d-concurrency.md`](docs/stages/stage-04d-concurrency.md)
+  for the check-then-act/lost-update/TOCTOU race, the three fixes
+  (optimistic conditional update, pessimistic row lock, and the unique-key
+  method already live in `DropClaim`'s composite primary key) and why no
+  `CHECK` constraint is added by default, deadlocks/livelocks and
+  consistent lock ordering, distributed locks and fencing tokens with the
+  honest single-node-Redis caveat, the decision rules, and the known
+  limits, and
+  [`docs/stages/stage-04d-findings.md`](docs/stages/stage-04d-findings.md)
+  for the naive strategy overselling a 5-capacity drop to 30 concurrent
+  claimants, the atomic and row_lock strategies both bounding the same
+  load to exactly 5 successful claims, a real Postgres deadlock (SQLSTATE
+  `40P01`) reproduced and then avoided by ordered locking, and a fencing
+  token rejecting a zombie write against a real disposable Redis, with
+  exact commands and output. Off by default; flip
+  `DROP_CLAIM_STRATEGY=atomic` (or `row_lock`) as an environment variable
+  on a local run the same way earlier stages' flags are set -- see
+  `docs/stages/stage-04d-findings.md`'s "Setup" for the exact local run
+  used for its demo.
 
 Later stages aren't built yet; this README will grow a stage map entry
 as each one lands.

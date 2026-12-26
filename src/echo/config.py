@@ -93,6 +93,23 @@ class Settings(BaseSettings):
     # List blocking every later message from ever being reclaimed.
     fanout_max_attempts: int = Field(default=5, gt=0)
 
+    # How POST /drops/{id}/claim guards capacity. "naive" is the stage-01
+    # raced check-then-act (read claimed_count, compare, insert+increment),
+    # kept as default so the oversell break stays reproducible for teaching
+    # and every pre-04d test is unchanged. "row_lock" takes a SELECT ... FOR
+    # UPDATE on the drop row first; "atomic" uses a single conditional UPDATE.
+    # See drops_service.py and docs/stages/stage-04d-concurrency.md.
+    drop_claim_strategy: Literal["naive", "row_lock", "atomic"] = "naive"
+
+    # Single-node Redis distributed lock for coordinating work across app
+    # instances (see locking.py), off by default and NOT in the claim path --
+    # for a single transactional database the row_lock/atomic strategies are
+    # the right fix; this is the teaching payload for 4d.4 (distributed
+    # locks, fencing tokens, zombie writes); drop_lock_ttl_ms is the lease
+    # length.
+    drop_lock_enabled: bool = False
+    drop_lock_ttl_ms: int = Field(default=10_000, gt=0)
+
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 

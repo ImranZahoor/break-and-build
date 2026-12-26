@@ -18,6 +18,39 @@ settings = get_settings()
 
 
 @pytest_asyncio.fixture
+async def pg_schema() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+    """A sessionmaker bound to a disposable, COMMITTED Postgres schema.
+
+    Unlike `db_session`, this does not wrap the test in one outer,
+    uncommitted transaction -- the schema and its tables are created and
+    committed up front, so independent sessions opened from the returned
+    sessionmaker are genuinely separate connections/transactions that can
+    see each other's committed writes. That's what makes it possible to
+    demonstrate a real cross-connection race (see test_drop_race.py);
+    `db_session`'s single shared, never-committed transaction cannot.
+    """
+    schema = f"test_{uuid.uuid4().hex[:12]}"
+    engine = create_async_engine(
+        settings.database_url,
+        future=True,
+        execution_options={"schema_translate_map": {None: schema}},
+    )
+
+    async with engine.begin() as conn:
+        await conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+        await conn.run_sync(Base.metadata.create_all)
+
+    maker = async_sessionmaker(engine, expire_on_commit=False)
+
+    try:
+        yield maker
+    finally:
+        async with engine.begin() as conn:
+            await conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        await engine.dispose()
+
+
+@pytest_asyncio.fixture
 async def db_session() -> AsyncIterator[AsyncSession]:
     """A rolled-back AsyncSession scoped to a disposable Postgres schema per test."""
     schema = f"test_{uuid.uuid4().hex[:12]}"
