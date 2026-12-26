@@ -9,6 +9,12 @@ reads that timeline instead of running the join -- but only when
 `Settings.fanout_enabled` is on. Off (the default), `get_feed` is exactly
 the original read-time query, byte-for-byte.
 
+Stage-04e shards users/posts across N databases (sharding.py), and that
+breaks the read-time join: `Follow` rows live on the follower's shard,
+`Post` rows live on the author's shard, and a SQL join can't span two
+separate databases. `_scatter_gather_feed` below is the fallback for that
+case -- see its docstring.
+
 Likes use the same insert-then-catch-IntegrityError pattern as follows:
 the composite PK on `Like` (user_id, post_id) is what makes a repeat like
 a no-op instead of a race between a check and an insert.
@@ -33,6 +39,7 @@ from echo.sessions import (
     get_session_store,
     get_user_aware_read_session,
 )
+from echo.sharding import ShardRouter, get_shard_router
 from echo.timeline import read_timeline
 
 router = APIRouter()
@@ -159,6 +166,58 @@ async def _timeline_feed(
     return [_feed_post(posts_by_id[pid]) for pid in post_ids if pid in posts_by_id]
 
 
+async def _scatter_gather_feed(
+    router: ShardRouter, user_id: int, limit: int, cursor: int | None
+) -> list[FeedPost]:
+    """Sharded fan-out-on-read: the honest fallback for when you haven't
+    precomputed a timeline (stage-04c's fan-out-on-write, `_timeline_feed`
+    above, IS the production answer -- it pays the fan-out once per post
+    at write time, so a feed read never has to scatter across shards at
+    all; this function is what you're stuck with on the read path when
+    you haven't).
+
+    `Follow` rows are sharded by `follower_id`, so `user_id`'s followee
+    ids live on `user_id`'s own shard -- one query there. `Post` rows are
+    sharded by `author_id`, scattered across every shard, so there's no
+    single place to ask "give me these authors' posts" -- every shard has
+    to be asked, and each one only holds (and returns) posts for the
+    authors it actually owns. Each shard is over-fetched up to `limit` rows
+    (it can't know up front how many of its rows will survive the global
+    sort), and the merge-sort-truncate below throws the excess away -- the
+    standard scatter-gather shape.
+    """
+    async with router.sessionmaker_for(user_id)() as udb:
+        result = await udb.execute(
+            select(Follow.followee_id).where(Follow.follower_id == user_id)
+        )
+        followee_ids = list(result.scalars().all())
+
+    if not followee_ids:
+        return []
+
+    all_posts: list[Post] = []
+    # A simple sequential loop over shards -- correct and easy to reason
+    # about. This could be `asyncio.gather`'d for lower latency, but each
+    # concurrent task would need to open its own session (an AsyncSession
+    # must not be shared across concurrent tasks); sequential is enough
+    # for a teaching example at this shard count.
+    for sessionmaker in router.all_sessionmakers():
+        async with sessionmaker() as sdb:
+            stmt = (
+                select(Post)
+                .where(Post.author_id.in_(followee_ids))
+                .order_by(Post.created_at.desc(), Post.id.desc())
+                .limit(limit)
+            )
+            if cursor is not None:
+                stmt = stmt.where(Post.id < cursor)
+            result = await sdb.execute(stmt)
+            all_posts.extend(result.scalars().all())
+
+    all_posts.sort(key=lambda post: (post.created_at, post.id), reverse=True)
+    return [_feed_post(post) for post in all_posts[:limit]]
+
+
 @router.get("/feed", response_model=list[FeedPost])
 async def get_feed(
     limit: int = Query(default=20, ge=1, le=100),
@@ -167,13 +226,18 @@ async def get_feed(
     db: AsyncSession = Depends(get_user_aware_read_session),
     settings: Settings = Depends(get_settings),
     fanout_redis: Redis | None = Depends(get_fanout_redis),
+    router: ShardRouter = Depends(get_shard_router),
 ) -> list[FeedPost]:
     if settings.fanout_enabled and fanout_redis is not None:
         return await _timeline_feed(db, fanout_redis, user.id, limit, cursor)
 
+    if router.shard_count > 1:
+        return await _scatter_gather_feed(router, user.id, limit, cursor)
+
     # Fan-out-on-read: join the follow graph against posts at request time.
-    # This is the only path when fanout is off (the default) -- unchanged
-    # from before this stage.
+    # This is the only path when fanout is off and unsharded (the default)
+    # -- unchanged from before this stage, including the injected `db`
+    # (and the `client` fixture's override of it) staying exactly as is.
     stmt = (
         select(Post)
         .join(Follow, Follow.followee_id == Post.author_id)
