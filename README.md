@@ -244,4 +244,6 @@ as each one lands.
 
 See
 [`docs/2026-12-07-practical-system-design-course-design.md`](docs/2026-12-07-practical-system-design-course-design.md)
-for the full course design.
+for the full course design, and
+[`docs/course/README.md`](docs/course/README.md) for the course index that
+maps each module to its stage tag and docs.
