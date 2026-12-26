@@ -27,6 +27,7 @@ from echo.sessions import (
     get_session_store,
     get_user_aware_read_session,
 )
+from echo.sharding import ShardRouter, get_shard_router
 
 router = APIRouter()
 
@@ -42,19 +43,19 @@ async def _like_count(db: AsyncSession, post_id: int) -> int:
     return result.scalar_one()
 
 
-@router.post("/posts", response_model=PostPublic, status_code=status.HTTP_201_CREATED)
-async def create_post(
-    body: str = Form(..., min_length=1, max_length=1000),
-    image: UploadFile | None = File(default=None),
-    user: User = Depends(current_user),
-    db: AsyncSession = Depends(get_session),
-    settings: Settings = Depends(get_settings),
-    store: MediaStore = Depends(get_media_store),
-    session_store: SessionStore = Depends(get_session_store),
-) -> PostPublic:
-    image_path = await save_upload(image, settings, store) if image is not None else None
-
-    post = Post(author_id=user.id, body=body, image_path=image_path)
+async def _write_post(
+    db: AsyncSession,
+    *,
+    author_id: int,
+    body: str,
+    image_path: str | None,
+    settings: Settings,
+) -> Post:
+    """The stage-04c outbox write sequence, unchanged, against whichever
+    session `create_post` hands it -- the injected primary session
+    (unsharded) or a session opened on the author's shard (sharded). Both
+    callers run this exact sequence so the two paths stay identical."""
+    post = Post(author_id=author_id, body=body, image_path=image_path)
     db.add(post)
     # Flush (not commit) to assign post.id/created_at -- the outbox row
     # below needs post.id, and must land in the SAME transaction as the
@@ -71,14 +72,17 @@ async def create_post(
     # (worker.relay_outbox) publishes unsent outbox rows to the stream
     # once this transaction has actually committed. Off (the default),
     # no outbox row is written and GET /feed stays the stage-01
-    # read-time join -- unchanged.
+    # read-time join -- unchanged. In sharded mode, this outbox row lands
+    # on the author's shard in the same transaction as the post itself --
+    # fanout-on-write and sharding are independent toggles, and composing
+    # them across shards is out of scope here.
     if settings.fanout_enabled:
         db.add(
             Outbox(
                 topic=FANOUT_STREAM,
                 payload={
                     "post_id": post.id,
-                    "author_id": user.id,
+                    "author_id": author_id,
                     "created_at": post.created_at.isoformat(),
                 },
             )
@@ -86,6 +90,37 @@ async def create_post(
 
     await db.commit()
     await db.refresh(post)
+    return post
+
+
+@router.post("/posts", response_model=PostPublic, status_code=status.HTTP_201_CREATED)
+async def create_post(
+    body: str = Form(..., min_length=1, max_length=1000),
+    image: UploadFile | None = File(default=None),
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_session),
+    settings: Settings = Depends(get_settings),
+    store: MediaStore = Depends(get_media_store),
+    session_store: SessionStore = Depends(get_session_store),
+    router: ShardRouter = Depends(get_shard_router),
+) -> PostPublic:
+    image_path = await save_upload(image, settings, store) if image is not None else None
+
+    # Unsharded (router.shard_count == 1, the default) keeps using the
+    # injected `db` exactly as before stage-04e -- this is what keeps
+    # conftest.py's `client` fixture's get_session override (and every
+    # pre-4e route/test) working unchanged. Only once the router is
+    # actually sharded does the write move to a session opened on the
+    # author's own shard.
+    if router.shard_count == 1:
+        post = await _write_post(
+            db, author_id=user.id, body=body, image_path=image_path, settings=settings
+        )
+    else:
+        async with router.sessionmaker_for(user.id)() as sdb:
+            post = await _write_post(
+                sdb, author_id=user.id, body=body, image_path=image_path, settings=settings
+            )
 
     # Read-your-writes: the author's next read should see this post even
     # if it hasn't reached a lagging replica yet (see sessions.py).
@@ -101,16 +136,34 @@ async def get_post(
     db: AsyncSession = Depends(get_user_aware_read_session),
     cache: Cache = Depends(get_cache),
     settings: Settings = Depends(get_settings),
+    router: ShardRouter = Depends(get_shard_router),
 ) -> PostPublic:
     async def _load_post() -> dict:
-        post = await db.get(Post, post_id)
-        if post is None:
-            # Signals "no value for this key" to the cache layer -- see
-            # cache.py's NotFound and negative caching. Translated back to
-            # a 404 below, whether this came from a fresh database miss or
-            # a cached negative entry.
-            raise NotFound()
-        return _post_public(post, like_count=await _like_count(db, post_id)).model_dump()
+        # Unsharded (the default): unchanged, reads via the injected
+        # read-your-writes-aware session.
+        if router.shard_count == 1:
+            post = await db.get(Post, post_id)
+            if post is None:
+                # Signals "no value for this key" to the cache layer --
+                # see cache.py's NotFound and negative caching. Translated
+                # back to a 404 below, whether this came from a fresh
+                # database miss or a cached negative entry.
+                raise NotFound()
+            return _post_public(post, like_count=await _like_count(db, post_id)).model_dump()
+
+        # Sharded: a post id alone doesn't reveal which shard its author
+        # lives on (unlike create_post, which has the author's id in
+        # hand), so scatter across every shard and return the first hit.
+        # A production system would encode the shard in the id, or keep a
+        # post_id -> shard lookup, instead of fanning out on every read.
+        for sessionmaker in router.all_sessionmakers():
+            async with sessionmaker() as sdb:
+                post = await sdb.get(Post, post_id)
+                if post is not None:
+                    return _post_public(
+                        post, like_count=await _like_count(sdb, post_id)
+                    ).model_dump()
+        raise NotFound()
 
     # Read-through cache-aside: a warm key skips the database entirely; a
     # miss (or a disabled/failed cache -- see cache.py's fail-open design)

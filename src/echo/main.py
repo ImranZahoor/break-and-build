@@ -10,6 +10,7 @@ from echo.media import make_media_store
 from echo.queue import make_fanout_redis
 from echo.routers import auth, drops, posts, social
 from echo.sessions import make_session_store
+from echo.sharding import make_shard_router
 
 
 def create_app() -> FastAPI:
@@ -42,6 +43,12 @@ def create_app() -> FastAPI:
     # payload (distributed locks, fencing tokens), not wired into the
     # claim path.
     app.state.drop_lock_redis = make_drop_lock_redis(get_settings())
+
+    # Shard router picked by settings.shard_database_urls (see
+    # sharding.py): empty by default (unsharded, wraps the existing
+    # primary sessionmaker unchanged), or N DSNs to route user-keyed
+    # writes/reads across via consistent hashing.
+    app.state.shard_router = make_shard_router(get_settings())
 
     app.include_router(auth.router)
     app.include_router(posts.router)
