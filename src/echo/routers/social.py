@@ -210,6 +210,12 @@ async def _scatter_gather_feed(
                 .limit(limit)
             )
             if cursor is not None:
+                # `Post.id` is a per-shard-local sequence, so a single id
+                # cursor doesn't mark one global position across shards --
+                # cross-shard pagination by id is only approximate here, an
+                # accepted teaching simplification (a real system would page
+                # on a shard-independent key, e.g. a snowflake id or an
+                # explicit (created_at, shard, id) cursor).
                 stmt = stmt.where(Post.id < cursor)
             result = await sdb.execute(stmt)
             all_posts.extend(result.scalars().all())

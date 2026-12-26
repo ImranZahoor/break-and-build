@@ -207,3 +207,69 @@ async def test_scatter_gather_matches_single_db_join(shards, pg_schema):
     single_db_bodies = [single_db_posts_by_id[pid] for pid in single_db_ids]
 
     assert [p.body for p in scattered] == single_db_bodies
+
+
+async def test_scatter_gather_orders_ties_by_id_desc_across_shards(shards):
+    """The `id DESC` secondary sort key is the real teaching payload: when
+    two posts share a `created_at`, the feed must break the tie by id
+    descending. The other two tests here seed every post with a distinct
+    `created_at`, so `created_at` alone totally orders them and the id
+    tiebreak is never exercised -- a regression that dropped or flipped it
+    (sorted ids ascending on ties, or omitted id) would pass them
+    undetected. This test pins the tiebreak directly: every post shares
+    ONE timestamp, so the entire result order is decided by id DESC alone,
+    both within a single shard's SQL and across the Python merge.
+    """
+    router, _schemas = shards
+
+    a, b, c = _ids_on_distinct_shards(router, 3)
+    u = _id_on_shard(router, 0, exclude=[a, b, c])
+    sessionmakers = router.all_sessionmakers()
+
+    # One identical timestamp for every post -> created_at carries no
+    # ordering information, so id DESC is the only thing that decides order.
+    tied = datetime(2024, 9, 1, 12, 0, 0)
+
+    # Post.id is a per-shard-LOCAL sequence, so letting the database assign
+    # ids would make "which tied post has the higher id" depend on insert
+    # interleaving across three independent sequences -- ambiguous. Set the
+    # ids explicitly so the expected id-DESC order is unambiguous.
+    #
+    # Author A (two posts, same shard) exercises the tiebreak WITHIN one
+    # shard's `ORDER BY created_at DESC, id DESC` SQL; B and C (one post
+    # each, on two different shards) exercise it ACROSS the Python merge of
+    # separate shards' results.
+    async with sessionmakers[router.shard_index_for(a)]() as sdb:
+        sdb.add(User(id=a, username="tie_author_a", password_hash="x"))
+        await sdb.flush()
+        sdb.add(Post(id=100, author_id=a, body="a_low", created_at=tied))
+        sdb.add(Post(id=400, author_id=a, body="a_high", created_at=tied))
+        await sdb.commit()
+
+    async with sessionmakers[router.shard_index_for(b)]() as sdb:
+        sdb.add(User(id=b, username="tie_author_b", password_hash="x"))
+        await sdb.flush()
+        sdb.add(Post(id=300, author_id=b, body="b_mid", created_at=tied))
+        await sdb.commit()
+
+    async with sessionmakers[router.shard_index_for(c)]() as sdb:
+        sdb.add(User(id=c, username="tie_author_c", password_hash="x"))
+        await sdb.flush()
+        sdb.add(Post(id=200, author_id=c, body="c_mid", created_at=tied))
+        await sdb.commit()
+
+    await _seed_follower(
+        sessionmakers[router.shard_index_for(u)], u, "tie_follower_u", [a, b, c]
+    )
+
+    feed = await _scatter_gather_feed(router, u, limit=20, cursor=None)
+
+    # All four share `tied`, so the only correct order is id DESC:
+    # 400 (A), 300 (B), 200 (C), 100 (A).
+    expected = [
+        pid for _, pid in sorted(
+            [(tied, 100), (tied, 400), (tied, 300), (tied, 200)], reverse=True
+        )
+    ]
+    assert expected == [400, 300, 200, 100]
+    assert [p.id for p in feed] == expected
