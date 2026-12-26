@@ -5,6 +5,7 @@ from prometheus_fastapi_instrumentator import Instrumentator
 
 from echo.cache import make_cache
 from echo.config import get_settings
+from echo.locking import make_drop_lock_redis
 from echo.media import make_media_store
 from echo.queue import make_fanout_redis
 from echo.routers import auth, drops, posts, social
@@ -35,6 +36,12 @@ def create_app() -> FastAPI:
     # a Redis client POST /posts enqueues onto and GET /feed reads a
     # precomputed timeline from.
     app.state.fanout_redis = make_fanout_redis(get_settings())
+
+    # Drop-lock redis client picked by settings.drop_lock_enabled (see
+    # locking.py): None by default -- this is the standalone 4d.4 teaching
+    # payload (distributed locks, fencing tokens), not wired into the
+    # claim path.
+    app.state.drop_lock_redis = make_drop_lock_redis(get_settings())
 
     app.include_router(auth.router)
     app.include_router(posts.router)

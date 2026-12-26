@@ -101,6 +101,15 @@ class Settings(BaseSettings):
     # See drops_service.py and docs/stages/stage-04d-concurrency.md.
     drop_claim_strategy: Literal["naive", "row_lock", "atomic"] = "naive"
 
+    # Single-node Redis distributed lock for coordinating work across app
+    # instances (see locking.py), off by default and NOT in the claim path --
+    # for a single transactional database the row_lock/atomic strategies are
+    # the right fix; this is the teaching payload for 4d.4 (distributed
+    # locks, fencing tokens, zombie writes); drop_lock_ttl_ms is the lease
+    # length.
+    drop_lock_enabled: bool = False
+    drop_lock_ttl_ms: int = Field(default=10_000, gt=0)
+
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 
