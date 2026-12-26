@@ -11,6 +11,8 @@ unchanged. "row_lock" and "atomic" are the fixes a later task
 implements; see docs/stages/stage-04d-concurrency.md.
 """
 
+from collections.abc import Iterable
+
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -78,6 +80,20 @@ async def _claim_naive(db: AsyncSession, drop_id: int, user_id: int) -> Drop:
     await db.commit()
     await db.refresh(drop)
     return drop
+
+
+async def lock_drops(db: AsyncSession, drop_ids: Iterable[int]) -> list[Drop]:
+    """Lock the named drops with `FOR UPDATE` in ascending id order.
+
+    A consistent global lock-acquisition order (always ascending id,
+    regardless of which order callers name the ids in) is what prevents
+    two transactions from forming a wait cycle and deadlocking -- see
+    `tests/test_drop_deadlock.py`.
+    """
+    result = await db.scalars(
+        select(Drop).where(Drop.id.in_(sorted(drop_ids))).order_by(Drop.id).with_for_update()
+    )
+    return list(result)
 
 
 async def _claim_row_lock(db: AsyncSession, drop_id: int, user_id: int) -> Drop:
