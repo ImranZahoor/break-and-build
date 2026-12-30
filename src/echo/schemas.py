@@ -34,6 +34,10 @@ class FeedPost(BaseModel):
     image_url: str | None
 
 
+class PostBatchRequest(BaseModel):
+    ids: list[int]
+
+
 class DropCreate(BaseModel):
     title: str = Field(min_length=1, max_length=255)
     capacity: int = Field(gt=0)

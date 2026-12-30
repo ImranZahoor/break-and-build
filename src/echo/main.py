@@ -8,7 +8,7 @@ from echo.config import get_settings
 from echo.locking import make_drop_lock_redis
 from echo.media import make_media_store
 from echo.queue import make_fanout_redis
-from echo.routers import auth, drops, posts, social
+from echo.routers import auth, drops, internal, posts, social
 from echo.sessions import make_session_store
 from echo.sharding import make_shard_router
 
@@ -54,6 +54,7 @@ def create_app() -> FastAPI:
     app.include_router(posts.router)
     app.include_router(social.router)
     app.include_router(drops.router)
+    app.include_router(internal.router)
 
     # Exposes GET /metrics with the default request-duration histogram
     # (http_request_duration_seconds) plus request counts, in flight, etc.
