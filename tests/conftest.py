@@ -13,8 +13,17 @@ from echo.db import Base, get_read_session, get_session
 from echo.main import create_app
 from echo.media import make_media_store
 from echo.sessions import get_user_aware_read_session
+from echo.sharding import ShardRouter
 
 settings = get_settings()
+
+# Never actually dialed -- see `shards` below: ShardRouter's own
+# constructor creates one engine per DSN, but we want each shard's engine
+# bound to a schema via schema_translate_map instead, so this placeholder
+# DSN only exists to get a real ShardRouter instance (correct ring and
+# shard_count) out of the public constructor before its engines/
+# sessionmakers are swapped for the schema-bound ones.
+_UNUSED_SHARD_DSN = "postgresql+asyncpg://unused:unused@shard.invalid/db"
 
 
 @pytest_asyncio.fixture
@@ -48,6 +57,59 @@ async def pg_schema() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
         async with engine.begin() as conn:
             await conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
         await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def shards() -> AsyncIterator[tuple[ShardRouter, list[str]]]:
+    """A 3-shard `ShardRouter` over 3 disposable, COMMITTED Postgres schemas.
+
+    Like `pg_schema`, each shard's schema and tables are created and
+    committed up front (not wrapped in one rolled-back transaction), so
+    sessions opened from the router's sessionmakers are genuinely separate
+    connections that see each other's committed writes -- what makes it
+    possible to check which shard's schema a row actually landed in.
+
+    Independent of `db_session`/`client`: the router here has nothing to
+    do with the unsharded app's primary database.
+    """
+    n = 3
+    schemas = [f"test_shard_{uuid.uuid4().hex[:12]}" for _ in range(n)]
+    engines = [
+        create_async_engine(
+            settings.database_url,
+            future=True,
+            execution_options={"schema_translate_map": {None: schema}},
+        )
+        for schema in schemas
+    ]
+
+    for engine, schema in zip(engines, schemas):
+        async with engine.begin() as conn:
+            await conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+            await conn.run_sync(Base.metadata.create_all)
+
+    sessionmakers = [
+        async_sessionmaker(engine, expire_on_commit=False) for engine in engines
+    ]
+
+    # Build a real ShardRouter (correct ring, shard_count == n) via its
+    # public constructor, then swap in the schema-bound engines/
+    # sessionmakers in place of the ones it built from the placeholder
+    # DSN -- those were never connected (create_async_engine is lazy), so
+    # disposing them is a cheap no-op.
+    router = ShardRouter([_UNUSED_SHARD_DSN] * n, unsharded_factory=object())
+    for placeholder_engine in router._engines:
+        await placeholder_engine.dispose()
+    router._engines = engines
+    router._sessionmakers = sessionmakers
+
+    try:
+        yield router, schemas
+    finally:
+        for engine, schema in zip(engines, schemas):
+            async with engine.begin() as conn:
+                await conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+            await engine.dispose()
 
 
 @pytest_asyncio.fixture

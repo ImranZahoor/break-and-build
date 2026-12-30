@@ -201,7 +201,7 @@ uv run pytest -q
   (behind the `fanout` profile, run alongside
   `docker-compose.horizontal.yml` for its `redis` service) for the
   dockerized path.
-- **Stage 04d, concurrency control** (current): the stage-01 Drops claim's
+- **Stage 04d, concurrency control**: the stage-01 Drops claim's
   check-then-act race, finally fixed, and used as the live example for the
   concurrency-control toolkit. `Settings.drop_claim_strategy`
   (`naive`/`row_lock`/`atomic`) selects the claim implementation
@@ -238,6 +238,41 @@ uv run pytest -q
   on a local run the same way earlier stages' flags are set -- see
   `docs/stages/stage-04d-findings.md`'s "Setup" for the exact local run
   used for its demo.
+- **Stage 04e, sharding** (current): Postgres split into three
+  independent shards (`ShardRouter`, `src/echo/sharding.py`), routed by
+  consistent hashing on a user id. `shard_database_urls` (empty by
+  default, unsharded) selects the DSNs; non-empty, `POST /posts` writes
+  to the author's own shard and `GET /posts/{id}` scatters across every
+  shard since a bare post id carries no shard information. The stage-01
+  feed join can't span shards at all (`Follow` rows live on the
+  follower's shard, `Post` rows on the author's), so `GET /feed` falls
+  back to a scatter-gather merge (`_scatter_gather_feed`, `social.py`)
+  when sharded and fan-out is off; stage 4c's fan-out-on-write is named
+  as the actual production answer, since it pays the cross-shard fan-out
+  once at write time instead of once per read. `keys_moved_fraction`/
+  `modulo_moved_fraction` demonstrate consistent hashing's bounded
+  resharding cost (roughly `1/(N+1)` of keys move when a shard is added)
+  against modulo's near-total reshuffle. See
+  [`docs/stages/stage-04e-sharding.md`](docs/stages/stage-04e-sharding.md)
+  for shard-key selection and what a bad one costs, the feed join
+  breaking and its two resolutions, data skew/hot shards (tied to the
+  04b hot-key problem), resharding and virtual nodes, the decision
+  rules, and the known limits (no cross-shard transactions or foreign
+  keys, ambiguous bare post ids, per-shard replication out of scope, hash
+  versus range partitioning), and
+  [`docs/stages/stage-04e-findings.md`](docs/stages/stage-04e-findings.md)
+  for posts landing on exactly the predicted shard, the real follow
+  endpoint's write missing the sharded feed read (and the scatter-gather
+  fix once follows are seeded on the right shard), one shard's row count
+  dwarfing the others under a skewed posting pattern, and the measured
+  resharding movement fractions, with exact commands and output. Off by
+  default; run it with:
+  ```
+  docker compose up -d db db-shard-0 db-shard-1 db-shard-2
+  ```
+  and `SHARD_DATABASE_URLS` set to the three shard DSNs on a local run --
+  see `docs/stages/stage-04e-findings.md`'s "Setup" for the exact local
+  run used for its demo.
 
 Later stages aren't built yet; this README will grow a stage map entry
 as each one lands.

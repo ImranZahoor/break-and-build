@@ -110,6 +110,14 @@ class Settings(BaseSettings):
     drop_lock_enabled: bool = False
     drop_lock_ttl_ms: int = Field(default=10_000, gt=0)
 
+    # Horizontal database sharding (see sharding.py). Empty (the default)
+    # means a single database -- every query uses the existing
+    # primary/replica engines unchanged, so every pre-4e test is
+    # unaffected. A non-empty list of N DSNs activates ShardRouter, which
+    # routes user-keyed rows to a shard by consistent hashing; see
+    # docs/stages/stage-04e-sharding.md.
+    shard_database_urls: list[str] = Field(default_factory=list)
+
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 

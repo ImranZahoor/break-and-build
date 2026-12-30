@@ -60,6 +60,63 @@ services:
       timeout: 5s
       retries: 10
 
+  # Stage-04e horizontal sharding: three independent Postgres instances,
+  # each a full shard (own schema, own `users`/`posts`/... tables, no
+  # replication between them -- unlike `db`/`db-replica` above, these
+  # don't stream from each other at all). The app picks one by consistent
+  # hashing on a user id (src/echo/sharding.py); SHARD_DATABASE_URLS (a
+  # JSON list of three DSNs) turns sharded mode on, empty/unset (the
+  # default) keeps using `db` above unsharded. Not behind a profile, so
+  # `docker compose up -d db-shard-0 db-shard-1 db-shard-2` works
+  # directly alongside `db`. See docs/stages/stage-04e-sharding.md.
+  db-shard-0:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: echo
+      POSTGRES_PASSWORD: echo
+      POSTGRES_DB: echo
+    ports:
+      - "5445:5432"
+    volumes:
+      - echo-db-shard-0-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U echo -d echo"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  db-shard-1:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: echo
+      POSTGRES_PASSWORD: echo
+      POSTGRES_DB: echo
+    ports:
+      - "5446:5432"
+    volumes:
+      - echo-db-shard-1-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U echo -d echo"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  db-shard-2:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: echo
+      POSTGRES_PASSWORD: echo
+      POSTGRES_DB: echo
+    ports:
+      - "5447:5432"
+    volumes:
+      - echo-db-shard-2-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U echo -d echo"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
   app:
     build: .
     environment:
@@ -169,3 +226,6 @@ services:
 volumes:
   echo-db-data:
   echo-db-replica-data:
+  echo-db-shard-0-data:
+  echo-db-shard-1-data:
+  echo-db-shard-2-data:
