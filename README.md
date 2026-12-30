@@ -238,7 +238,7 @@ uv run pytest -q
   on a local run the same way earlier stages' flags are set -- see
   `docs/stages/stage-04d-findings.md`'s "Setup" for the exact local run
   used for its demo.
-- **Stage 04e, sharding** (current): Postgres split into three
+- **Stage 04e, sharding**: Postgres split into three
   independent shards (`ShardRouter`, `src/echo/sharding.py`), routed by
   consistent hashing on a user id. `shard_database_urls` (empty by
   default, unsharded) selects the DSNs; non-empty, `POST /posts` writes
@@ -273,6 +273,46 @@ uv run pytest -q
   and `SHARD_DATABASE_URLS` set to the three shard DSNs on a local run --
   see `docs/stages/stage-04e-findings.md`'s "Setup" for the exact local
   run used for its demo.
+- **Stage 05a, splitting out Feed** (current): the first stage that
+  draws an actual service boundary instead of scaling the monolith.
+  Feed becomes its own process (`services/feed_svc`, `GET /feed` only,
+  a Redis timeline, graph-free), posts-core keeps everything else
+  (`Follow`, auth, the posts table, a new internal `POST /internal/
+  posts:batch` feed-svc calls to hydrate post bodies), and a gateway
+  (`services/gateway`) becomes the single public entrypoint, validating
+  the `echo_session` cookie against the shared Redis-backed session
+  store and routing `/feed` to feed-svc, everything else to posts-core.
+  The post write and the timeline write are no longer one Postgres
+  transaction -- they're two services against two stores -- so the same
+  outbox pattern 4c's monolith worker used gets reused across the split:
+  `posts-core-relay` (`services/posts_core/relay.py::relay_fanout`)
+  resolves the author's current followers (it owns the social graph)
+  and publishes one already-addressed `{user_id, post_id}` event per
+  follower onto a new stream (`timeline:writes`); `feed-worker`
+  (`services/feed_svc/worker.py`) applies each one to that user's
+  timeline, idempotently, never touching Postgres or `Follow`. See
+  [`docs/stages/stage-05a-split.md`](docs/stages/stage-05a-split.md) for
+  what the split costs (an extra hop, two deployables, no more
+  free cross-store transaction) and buys, the producer-resolves-
+  recipients boundary decision, the outbox saga across services,
+  eventual consistency and idempotency, why this isn't a saga with
+  compensation (an append-only timeline has nothing to undo), the
+  decision rules, and the known limits, and
+  [`docs/stages/stage-05a-findings.md`](docs/stages/stage-05a-findings.md)
+  for a real post crossing both services to reach a follower's feed, a
+  deliberately planted baseline showing a naive synchronous cross-
+  service write losing the timeline entry under an outage with nothing
+  to retry it, and the real outbox saga surviving the identical outage,
+  with exact commands and output. Run the split with:
+  ```
+  docker compose -f docker-compose.yml -f docker-compose.microservices.yml \
+    up -d db redis posts-core posts-core-relay feed-svc feed-worker gateway
+  ```
+  The gateway (port 8100) is the only published port in this profile;
+  plain `docker compose up` (no override file) is still the unsplit
+  monolith, unaffected by this profile's existence -- see
+  `docs/stages/stage-05a-findings.md`'s "Setup" for the exact build/up
+  commands used for its demo.
 
 Later stages aren't built yet; this README will grow a stage map entry
 as each one lands.

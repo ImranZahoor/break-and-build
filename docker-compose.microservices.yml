@@ -1,0 +1,168 @@
+## Stage-05a microservices topology: posts-core (the existing app),
+## posts-core-relay (the producer half of the timeline:writes saga,
+## services/posts_core/relay.py), feed-svc (the new read-only feed
+## service, services/feed_svc/app.py), feed-worker (the consumer half of
+## the saga, services/feed_svc/worker.py), and gateway (the single public
+## entrypoint, services/gateway/app.py) -- see docs/stages/
+## stage-05a-split.md for the lesson and stage-05a-findings.md for the
+## demo this profile is built to run.
+##
+## Unlike docker-compose.horizontal.yml, the base docker-compose.yml's
+## `db` has no Postgres read replica equivalent here and, more
+## importantly, no `redis` service of its own -- redis only exists in
+## horizontal.yml's override today, so this file defines its own `redis`
+## (the one store every one of these five services, and nothing else in
+## the base file, shares).
+##
+## Run alongside the base compose file, naming only the services this
+## profile needs (the base `app` service and its host port 8000 stay out
+## of the way -- plain `docker compose up` is still the unsplit monolith,
+## unaffected by this file's existence):
+##
+##   docker compose -f docker-compose.yml -f docker-compose.microservices.yml \
+##     up -d db redis posts-core posts-core-relay feed-svc feed-worker gateway
+##
+## The gateway's port 8100 is the ONLY published port across this whole
+## profile -- posts-core, feed-svc, redis, and the two background workers
+## are all internal-network-only, exactly like a real deployment where
+## only the edge is reachable from outside.
+
+services:
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # The split's posts-core: the existing monolith app, unchanged code,
+  # run with SESSION_BACKEND=redis (critical -- the gateway validates the
+  # same echo_session tokens posts-core's login/signup write, which only
+  # works if both read and write the same Redis) and FANOUT_ENABLED=true
+  # (so POST /posts writes the Outbox row posts-core-relay fans out).
+  # No published port: only the gateway is public.
+  posts-core:
+    build: .
+    environment:
+      DATABASE_URL: postgresql+asyncpg://echo:echo@db:5432/echo
+      REDIS_URL: redis://redis:6379/0
+      SESSION_BACKEND: redis
+      FANOUT_ENABLED: "true"
+      MEDIA_DIR: media
+      MAX_UPLOAD_BYTES: "5000000"
+    cpus: ${APP_CPUS:-1}
+    mem_limit: ${APP_MEMORY:-512m}
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # The producer half of the timeline:writes saga (services/posts_core/
+  # relay.py::run_relay): resolves each unsent Outbox row's author's
+  # current followers (it owns the social graph, so it needs Postgres)
+  # and emits one already-addressed {user_id, post_id} event per follower
+  # onto `timeline:writes`. Same DATABASE_URL/REDIS_URL as posts-core,
+  # since it reads the same Outbox table and writes onto the same Redis.
+  posts-core-relay:
+    build: .
+    command: ["python", "-m", "services.posts_core.relay"]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://echo:echo@db:5432/echo
+      REDIS_URL: redis://redis:6379/0
+    cpus: ${APP_CPUS:-1}
+    mem_limit: ${APP_MEMORY:-512m}
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # The split's read path (services/feed_svc/app.py::create_feed_app):
+  # GET /feed only. Graph-free and Postgres-free by construction -- it
+  # reads the Redis timeline and hydrates post bodies by calling
+  # posts-core's internal bulk endpoint over HTTP, its only contract with
+  # the other service. No published port: only the gateway is public.
+  feed-svc:
+    build: .
+    command:
+      [
+        "uvicorn",
+        "services.feed_svc.app:create_feed_app",
+        "--factory",
+        "--host", "0.0.0.0",
+        "--port", "8000",
+      ]
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      POSTS_CORE_URL: http://posts-core:8000
+    cpus: ${APP_CPUS:-1}
+    mem_limit: ${APP_MEMORY:-512m}
+    healthcheck:
+      # GET /feed 401s without X-User-Id (see app.py) -- a liveness check
+      # has no real session, so it sends a throwaway numeric id just to
+      # get past that check and reach a real 200.
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen(urllib.request.Request('http://localhost:8000/feed', headers={'X-User-Id': '0'}), timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    depends_on:
+      redis:
+        condition: service_healthy
+      posts-core:
+        condition: service_healthy
+
+  # The consumer half of the saga (services/feed_svc/worker.py::
+  # run_feed_worker): applies each {user_id, post_id} event to that
+  # user's Redis-backed timeline. Never imports echo.models/echo.db --
+  # Postgres-free, same as feed-svc above, and for the same reason.
+  feed-worker:
+    build: .
+    command: ["python", "-m", "services.feed_svc.worker"]
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      TIMELINE_MAX_LEN: ${TIMELINE_MAX_LEN:-800}
+    cpus: ${APP_CPUS:-1}
+    mem_limit: ${APP_MEMORY:-512m}
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  # The single public entrypoint (services/gateway/app.py::
+  # create_gateway_app): validates the echo_session cookie against the
+  # shared Redis-backed session store and forwards a trusted X-User-Id,
+  # routing /feed to feed-svc and everything else to posts-core. Reuses
+  # echo.config.get_settings() for its session store (see gateway/
+  # config.py's build_session_store docstring), which requires
+  # DATABASE_URL to validate even though the gateway never queries
+  # Postgres itself.
+  gateway:
+    build: .
+    command:
+      [
+        "uvicorn",
+        "services.gateway.app:create_gateway_app",
+        "--factory",
+        "--host", "0.0.0.0",
+        "--port", "8000",
+      ]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://echo:echo@db:5432/echo
+      POSTS_CORE_URL: http://posts-core:8000
+      FEED_SVC_URL: http://feed-svc:8000
+      REDIS_URL: redis://redis:6379/0
+    cpus: ${APP_CPUS:-1}
+    mem_limit: ${APP_MEMORY:-512m}
+    ports:
+      - "8100:8000"
+    depends_on:
+      posts-core:
+        condition: service_healthy
+      feed-svc:
+        condition: service_healthy
