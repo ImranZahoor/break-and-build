@@ -17,6 +17,7 @@ override all do what they claim.
 
 import httpx
 from fastapi import FastAPI, Request
+from fastapi.responses import Response
 
 from services.gateway.app import create_gateway_app
 
@@ -149,3 +150,36 @@ async def test_client_cannot_inject_user_id_on_auth_optional_path():
 
     assert r.status_code == 200
     assert posts_core_calls == [{"path": "/auth/login", "x_user_id": None}]
+
+
+async def test_multiple_set_cookie_headers_survive_proxy():
+    """An upstream response that sets TWO Set-Cookie headers must reach
+    the client as TWO separate, byte-preserved Set-Cookie headers -- not
+    one comma-joined header. A dict (or httpx.Headers.items()) collapses
+    repeats, so this proves the gateway forwards from the raw header list
+    instead."""
+    stub = FastAPI()
+
+    @stub.api_route("/{path:path}", methods=["GET", "POST"])
+    async def set_two_cookies(path: str) -> Response:
+        response = Response(content=b"ok")
+        response.raw_headers.append((b"set-cookie", b"a=1; Path=/"))
+        response.raw_headers.append((b"set-cookie", b"b=2; Path=/"))
+        return response
+
+    app = create_gateway_app()
+    app.state.store = FakeSessionStore()
+    app.state.http = httpx.AsyncClient(
+        mounts={
+            f"all://{httpx.URL(POSTS_CORE_URL).host}": httpx.ASGITransport(app=stub),
+        }
+    )
+
+    async with await make_client(app, cookies={"echo_session": VALID_TOKEN}) as client:
+        r = await client.get("/posts/1")
+
+    assert r.status_code == 200
+    set_cookies = r.headers.get_list("set-cookie")
+    assert len(set_cookies) == 2
+    assert "a=1; Path=/" in set_cookies
+    assert "b=2; Path=/" in set_cookies

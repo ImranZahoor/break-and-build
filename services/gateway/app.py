@@ -100,16 +100,26 @@ def create_gateway_app() -> FastAPI:
             content=body,
         )
 
-        response_headers = {
-            key: value
-            for key, value in upstream.headers.items()
-            if key.lower() not in HOP_BY_HOP_RESPONSE_HEADERS
-        }
+        # Build raw (name, value) byte pairs rather than a dict: a dict --
+        # and httpx.Headers.items(), which comma-joins repeats -- would
+        # collapse duplicate response headers into one. Some upstream
+        # responses legitimately send a header more than once (most
+        # notably multiple Set-Cookie headers), and comma-joining those
+        # corrupts them (a cookie's Expires attribute even contains a
+        # comma itself). Iterating .raw preserves each occurrence
+        # byte-for-byte, so N upstream Set-Cookie headers stay N headers.
+        body = upstream.content
+        raw_headers = [
+            (name, value)
+            for name, value in upstream.headers.raw
+            if name.decode("latin-1").lower() not in HOP_BY_HOP_RESPONSE_HEADERS
+        ]
+        # content-length was stripped above (hop-by-hop); set it from the
+        # body we actually forward so the downstream framing is correct.
+        raw_headers.append((b"content-length", str(len(body)).encode("latin-1")))
 
-        return Response(
-            content=upstream.content,
-            status_code=upstream.status_code,
-            headers=response_headers,
-        )
+        response = Response(content=body, status_code=upstream.status_code)
+        response.raw_headers = raw_headers
+        return response
 
     return app
