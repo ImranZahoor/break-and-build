@@ -31,6 +31,10 @@ dev = [
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+# Repo root on sys.path so tests can import the top-level `services/`
+# package (feed-svc and friends live outside src/echo on purpose -- they
+# are separate services, not part of the monolith).
+pythonpath = ["."]
 
 [build-system]
 requires = ["hatchling"]
