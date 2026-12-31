@@ -18,7 +18,14 @@ from redis.asyncio import Redis
 
 from echo.timeline import read_timeline
 
-from .config import POSTS_CORE_URL, REDIS_URL
+from .circuit import CircuitBreaker
+from .config import (
+    BREAKER_FAIL_THRESHOLD,
+    BREAKER_RESET_SECONDS,
+    HYDRATE_TIMEOUT_SECONDS,
+    POSTS_CORE_URL,
+    REDIS_URL,
+)
 
 
 def get_redis(request: Request) -> Redis:
@@ -29,10 +36,15 @@ def get_http(request: Request) -> httpx.AsyncClient:
     return request.app.state.http
 
 
+def get_breaker(request: Request) -> CircuitBreaker:
+    return request.app.state.breaker
+
+
 def create_feed_app() -> FastAPI:
     app = FastAPI(title="feed-svc")
     app.state.redis = Redis.from_url(REDIS_URL)
     app.state.http = httpx.AsyncClient(base_url=POSTS_CORE_URL)
+    app.state.breaker = CircuitBreaker(BREAKER_FAIL_THRESHOLD, BREAKER_RESET_SECONDS)
 
     @app.get("/feed")
     async def get_feed(
@@ -47,13 +59,25 @@ def create_feed_app() -> FastAPI:
 
         redis = get_redis(request)
         http = get_http(request)
+        breaker = get_breaker(request)
 
         ids = await read_timeline(redis, user_id, limit, cursor)
         if not ids:
             return []
 
-        response = await http.post("/internal/posts:batch", json={"ids": ids})
-        response.raise_for_status()
+        if not breaker.allow():
+            return [{"id": post_id, "degraded": True} for post_id in ids]
+
+        try:
+            response = await http.post(
+                "/internal/posts:batch", json={"ids": ids}, timeout=HYDRATE_TIMEOUT_SECONDS
+            )
+            response.raise_for_status()
+        except httpx.HTTPError:
+            breaker.record_failure()
+            return [{"id": post_id, "degraded": True} for post_id in ids]
+
+        breaker.record_success()
         posts_by_id = {post["id"]: post for post in response.json()}
 
         return [posts_by_id[post_id] for post_id in ids if post_id in posts_by_id]
