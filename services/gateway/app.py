@@ -25,8 +25,10 @@ import httpx
 from fastapi import Cookie, FastAPI, HTTPException, Request, Response
 
 from echo.sessions import SessionStore
+from services import discovery
+from services.tracing import TraceMiddleware, current_trace_id, propagation_header
 
-from .config import FEED_SVC_URL, POSTS_CORE_URL, build_session_store
+from .config import build_session_store
 
 # Proxied without requiring (or looking at) a session: there's no user
 # identity yet to resolve at signup/login, and healthz is an
@@ -55,14 +57,15 @@ def get_store(request: Request) -> SessionStore:
 
 def _target_base_url(path: str) -> str:
     if path == "/feed" or path.startswith("/feed/"):
-        return FEED_SVC_URL
-    return POSTS_CORE_URL
+        return discovery.resolve("feed-svc")
+    return discovery.resolve("posts-core")
 
 
 def create_gateway_app() -> FastAPI:
     app = FastAPI(title="gateway")
     app.state.http = httpx.AsyncClient()
     app.state.store = build_session_store()
+    app.add_middleware(TraceMiddleware, service="gateway")
 
     @app.api_route(
         "/{path:path}",
@@ -89,6 +92,16 @@ def create_gateway_app() -> FastAPI:
             if user_id is None:
                 raise HTTPException(status_code=401, detail="not authenticated")
             headers["x-user-id"] = str(user_id)
+
+        # Additive: forward the current request's trace id downstream so
+        # one external request carries one trace id across every hop.
+        # TraceMiddleware above has already set this by the time this
+        # handler runs, so it's never None here -- but current_trace_id()
+        # could in principle be None outside a traced request, and
+        # propagation_header(None) would be wrong, hence the guard.
+        trace_id = current_trace_id()
+        if trace_id is not None:
+            headers.update(propagation_header(trace_id))
 
         body = await request.body()
 

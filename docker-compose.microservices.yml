@@ -44,6 +44,14 @@ services:
   # No published port: only the gateway is public.
   posts-core:
     build: .
+    command:
+      [
+        "uvicorn",
+        "services.posts_core.app:create_posts_core_app",
+        "--factory",
+        "--host", "0.0.0.0",
+        "--port", "8000",
+      ]
     environment:
       DATABASE_URL: postgresql+asyncpg://echo:echo@db:5432/echo
       REDIS_URL: redis://redis:6379/0

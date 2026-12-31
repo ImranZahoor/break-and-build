@@ -17,6 +17,7 @@ from fastapi import FastAPI, Header, HTTPException, Query, Request
 from redis.asyncio import Redis
 
 from echo.timeline import read_timeline
+from services.tracing import TraceMiddleware, current_trace_id, propagation_header
 
 from .circuit import CircuitBreaker
 from .config import (
@@ -45,6 +46,7 @@ def create_feed_app() -> FastAPI:
     app.state.redis = Redis.from_url(REDIS_URL)
     app.state.http = httpx.AsyncClient(base_url=POSTS_CORE_URL)
     app.state.breaker = CircuitBreaker(BREAKER_FAIL_THRESHOLD, BREAKER_RESET_SECONDS)
+    app.add_middleware(TraceMiddleware, service="feed-svc")
 
     @app.get("/feed")
     async def get_feed(
@@ -69,8 +71,12 @@ def create_feed_app() -> FastAPI:
             return [{"id": post_id, "degraded": True} for post_id in ids]
 
         try:
+            trace_id = current_trace_id()
             response = await http.post(
-                "/internal/posts:batch", json={"ids": ids}, timeout=HYDRATE_TIMEOUT_SECONDS
+                "/internal/posts:batch",
+                json={"ids": ids},
+                timeout=HYDRATE_TIMEOUT_SECONDS,
+                headers=propagation_header(trace_id) if trace_id is not None else None,
             )
             response.raise_for_status()
         except httpx.HTTPError:
