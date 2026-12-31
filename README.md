@@ -345,7 +345,7 @@ uv run pytest -q
   microservices profile as 05a; see
   `docs/stages/stage-05b-findings.md`'s "Setup" for the exact commands
   used for its demo.
-- **Stage 05c, finding each other and tracing** (current): two more
+- **Stage 05c, finding each other and tracing**: two more
   basic questions a split raises -- how a client finds the right
   service, and how to tell which log lines across which processes
   belong to the same request -- answered with a tiny env-backed service
@@ -380,7 +380,40 @@ uv run pytest -q
   microservices profile as 05a/05b; see
   `docs/stages/stage-05c-findings.md`'s "Setup" for the exact commands
   used for its demo.
+- **Stage 05d, should you actually do this?** (current, Module 5
+  complete): the question 05a-05c never asked -- was splitting Feed out
+  the right call -- answered on Echo's own measured numbers. The same
+  fanned-out `GET /feed`, timed on both topologies (the stage-01
+  monolith with fan-out-on-write on, and the full microservices split),
+  came out roughly 3x slower on the split (1.95ms vs 5.64ms median,
+  warmed, loopback), and a working feed needs four pieces to run in the
+  monolith (`app`, `worker`, `db`, `redis`) versus seven in the split
+  (`gateway`, `posts-core`, `posts-core-relay`, `feed-svc`,
+  `feed-worker`, `redis`, `db`). See
+  [`docs/stages/stage-05d-tradeoffs.md`](docs/stages/stage-05d-tradeoffs.md)
+  for the honest case for the split (the fan-out/feed is the one piece
+  whose scaling needs genuinely diverge; Conway's law at larger
+  org scale), the case against on Echo's own numbers (every
+  cross-service call is a latency cost and a failure mode that forced
+  05b's breaker and 05c's gateway/tracing to exist; a single
+  transaction became a saga; more deployables and stores to monitor),
+  the course's synthesis (a well-scaled modular monolith -- stages 01
+  through 04e's whole toolkit -- is often the right permanent answer;
+  split only the specific piece whose scaling, deploy cadence, or team
+  ownership genuinely diverges, and only after the monolith has been
+  pushed to its limits), the decision rules, and the known limits
+  (one service split for teaching, not a real org; one laptop's
+  loopback numbers, not a guarantee of any absolute millisecond
+  elsewhere), and
+  [`docs/stages/stage-05d-findings.md`](docs/stages/stage-05d-findings.md)
+  for the full measured comparison -- the same feed working identically
+  on both topologies, the 100-request latency runs, and the
+  piece-by-piece operational surface count -- with exact commands and
+  output. No new code this stage; see
+  `docs/stages/stage-05d-findings.md`'s "Setup" for the exact commands
+  used to bring up both topologies for its demo.
 
+Module 5 (splitting the monolith into real services) is complete.
 Later stages aren't built yet; this README will grow a stage map entry
 as each one lands.
 
