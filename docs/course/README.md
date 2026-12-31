@@ -24,11 +24,12 @@ The pedagogy is the same every stage: build, load-test until it breaks, diagnose
 | 4d Concurrency (the Drops race) | [module-04d-concurrency.md](module-04d-concurrency.md) | `stage-04d-concurrency` | [lesson](../stages/stage-04d-concurrency.md) / [findings](../stages/stage-04d-findings.md) |
 | 4e Sharding | [module-04e-sharding.md](module-04e-sharding.md) | `stage-04e-sharding` | [lesson](../stages/stage-04e-sharding.md) / [findings](../stages/stage-04e-findings.md) |
 | 5a Splitting out Feed | upcoming | `stage-05a-split` | [lesson](../stages/stage-05a-split.md) / [findings](../stages/stage-05a-findings.md) |
+| 5b Circuit breaker | upcoming | `stage-05b-circuit-breaker` | [lesson](../stages/stage-05b-circuit-breaker.md) / [findings](../stages/stage-05b-findings.md) |
 | 6 Capstone and interview prep | upcoming | upcoming | upcoming |
 
 Module 4 (the data tier, stages 04a through 04e) is the core of the course.
 Module 5 (splitting the monolith into real services) is in progress,
-starting with 05a.
+continuing with 05b.
 
 ## How each pluggable fix is gated
 

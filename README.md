@@ -273,7 +273,7 @@ uv run pytest -q
   and `SHARD_DATABASE_URLS` set to the three shard DSNs on a local run --
   see `docs/stages/stage-04e-findings.md`'s "Setup" for the exact local
   run used for its demo.
-- **Stage 05a, splitting out Feed** (current): the first stage that
+- **Stage 05a, splitting out Feed**: the first stage that
   draws an actual service boundary instead of scaling the monolith.
   Feed becomes its own process (`services/feed_svc`, `GET /feed` only,
   a Redis timeline, graph-free), posts-core keeps everything else
@@ -313,6 +313,38 @@ uv run pytest -q
   monolith, unaffected by this profile's existence -- see
   `docs/stages/stage-05a-findings.md`'s "Setup" for the exact build/up
   commands used for its demo.
+- **Stage 05b, circuit breaker** (current): 05a's one new cross-service
+  call -- `GET /feed`'s hydrate request back into posts-core -- had no
+  bound on how long it could take and nothing remembering whether it
+  had been failing. This stage adds both: a client-side timeout
+  (`HYDRATE_TIMEOUT_SECONDS`, default `2.0`) on the hydrate call itself,
+  and a hand-rolled closed/open/half-open circuit breaker
+  (`services/feed_svc/circuit.py::CircuitBreaker`,
+  `BREAKER_FAIL_THRESHOLD` default `5`, `BREAKER_RESET_SECONDS` default
+  `10.0`) that opens after enough consecutive failures and fast-fails
+  without even attempting the call while open. Either path -- a
+  timed-out/errored call, or an open breaker -- returns a degraded feed
+  (`[{"id": post_id, "degraded": true}, ...]`, still `200`) instead of
+  hanging or erroring; a healthy posts-core gets the same fully
+  hydrated feed as 05a. See
+  [`docs/stages/stage-05b-circuit-breaker.md`](docs/stages/stage-05b-circuit-breaker.md)
+  for why a synchronous cross-service call needs a timeout, the cascade
+  a timeout alone doesn't stop, the breaker's three states, why
+  fast-failing while open protects both services, the degraded
+  fallback, the decision rules, and the known limits (the breaker is
+  in-process and per-replica; a shared breaker or a service mesh is the
+  production step; bulkheads and retry-with-jitter are named as
+  complementary, not built), and
+  [`docs/stages/stage-05b-findings.md`](docs/stages/stage-05b-findings.md)
+  for a real posts-core frozen (not stopped, so the connection hangs
+  instead of refusing) and `GET /feed` bounded to the timeout instead
+  of hanging, five consecutive failures tripping the breaker open and
+  every read after that fast-failing without attempting the call, and
+  posts-core recovering and the breaker closing automatically once the
+  reset window passes, with exact commands and output. Runs on the same
+  microservices profile as 05a; see
+  `docs/stages/stage-05b-findings.md`'s "Setup" for the exact commands
+  used for its demo.
 
 Later stages aren't built yet; this README will grow a stage map entry
 as each one lands.
