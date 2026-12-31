@@ -238,7 +238,7 @@ uv run pytest -q
   on a local run the same way earlier stages' flags are set -- see
   `docs/stages/stage-04d-findings.md`'s "Setup" for the exact local run
   used for its demo.
-- **Stage 04e, sharding** (current): Postgres split into three
+- **Stage 04e, sharding**: Postgres split into three
   independent shards (`ShardRouter`, `src/echo/sharding.py`), routed by
   consistent hashing on a user id. `shard_database_urls` (empty by
   default, unsharded) selects the DSNs; non-empty, `POST /posts` writes
@@ -273,7 +273,147 @@ uv run pytest -q
   and `SHARD_DATABASE_URLS` set to the three shard DSNs on a local run --
   see `docs/stages/stage-04e-findings.md`'s "Setup" for the exact local
   run used for its demo.
+- **Stage 05a, splitting out Feed**: the first stage that
+  draws an actual service boundary instead of scaling the monolith.
+  Feed becomes its own process (`services/feed_svc`, `GET /feed` only,
+  a Redis timeline, graph-free), posts-core keeps everything else
+  (`Follow`, auth, the posts table, a new internal `POST /internal/
+  posts:batch` feed-svc calls to hydrate post bodies), and a gateway
+  (`services/gateway`) becomes the single public entrypoint, validating
+  the `echo_session` cookie against the shared Redis-backed session
+  store and routing `/feed` to feed-svc, everything else to posts-core.
+  The post write and the timeline write are no longer one Postgres
+  transaction -- they're two services against two stores -- so the same
+  outbox pattern 4c's monolith worker used gets reused across the split:
+  `posts-core-relay` (`services/posts_core/relay.py::relay_fanout`)
+  resolves the author's current followers (it owns the social graph)
+  and publishes one already-addressed `{user_id, post_id}` event per
+  follower onto a new stream (`timeline:writes`); `feed-worker`
+  (`services/feed_svc/worker.py`) applies each one to that user's
+  timeline, idempotently, never touching Postgres or `Follow`. See
+  [`docs/stages/stage-05a-split.md`](docs/stages/stage-05a-split.md) for
+  what the split costs (an extra hop, two deployables, no more
+  free cross-store transaction) and buys, the producer-resolves-
+  recipients boundary decision, the outbox saga across services,
+  eventual consistency and idempotency, why this isn't a saga with
+  compensation (an append-only timeline has nothing to undo), the
+  decision rules, and the known limits, and
+  [`docs/stages/stage-05a-findings.md`](docs/stages/stage-05a-findings.md)
+  for a real post crossing both services to reach a follower's feed, a
+  deliberately planted baseline showing a naive synchronous cross-
+  service write losing the timeline entry under an outage with nothing
+  to retry it, and the real outbox saga surviving the identical outage,
+  with exact commands and output. Run the split with:
+  ```
+  docker compose -f docker-compose.yml -f docker-compose.microservices.yml \
+    up -d db redis posts-core posts-core-relay feed-svc feed-worker gateway
+  ```
+  The gateway (port 8100) is the only published port in this profile;
+  plain `docker compose up` (no override file) is still the unsplit
+  monolith, unaffected by this profile's existence -- see
+  `docs/stages/stage-05a-findings.md`'s "Setup" for the exact build/up
+  commands used for its demo.
+- **Stage 05b, circuit breaker**: 05a's one new cross-service
+  call -- `GET /feed`'s hydrate request back into posts-core -- had no
+  bound on how long it could take and nothing remembering whether it
+  had been failing. This stage adds both: a client-side timeout
+  (`HYDRATE_TIMEOUT_SECONDS`, default `2.0`) on the hydrate call itself,
+  and a hand-rolled closed/open/half-open circuit breaker
+  (`services/feed_svc/circuit.py::CircuitBreaker`,
+  `BREAKER_FAIL_THRESHOLD` default `5`, `BREAKER_RESET_SECONDS` default
+  `10.0`) that opens after enough consecutive failures and fast-fails
+  without even attempting the call while open. Either path -- a
+  timed-out/errored call, or an open breaker -- returns a degraded feed
+  (`[{"id": post_id, "degraded": true}, ...]`, still `200`) instead of
+  hanging or erroring; a healthy posts-core gets the same fully
+  hydrated feed as 05a. See
+  [`docs/stages/stage-05b-circuit-breaker.md`](docs/stages/stage-05b-circuit-breaker.md)
+  for why a synchronous cross-service call needs a timeout, the cascade
+  a timeout alone doesn't stop, the breaker's three states, why
+  fast-failing while open protects both services, the degraded
+  fallback, the decision rules, and the known limits (the breaker is
+  in-process and per-replica; a shared breaker or a service mesh is the
+  production step; bulkheads and retry-with-jitter are named as
+  complementary, not built), and
+  [`docs/stages/stage-05b-findings.md`](docs/stages/stage-05b-findings.md)
+  for a real posts-core frozen (not stopped, so the connection hangs
+  instead of refusing) and `GET /feed` bounded to the timeout instead
+  of hanging, five consecutive failures tripping the breaker open and
+  every read after that fast-failing without attempting the call, and
+  posts-core recovering and the breaker closing automatically once the
+  reset window passes, with exact commands and output. Runs on the same
+  microservices profile as 05a; see
+  `docs/stages/stage-05b-findings.md`'s "Setup" for the exact commands
+  used for its demo.
+- **Stage 05c, finding each other and tracing**: two more
+  basic questions a split raises -- how a client finds the right
+  service, and how to tell which log lines across which processes
+  belong to the same request -- answered with a tiny env-backed service
+  registry (`services/discovery.py::resolve`, mapping a logical service
+  name to its URL instead of every caller hardcoding one) and a
+  hand-rolled W3C-shaped distributed trace id
+  (`services/tracing.py::TraceMiddleware`/`current_trace_id`/
+  `propagation_header`) that the gateway mints or reuses from an
+  incoming `traceparent` header, logs, and forwards on every outbound
+  hop with a fresh span id, so one external request's trace id is the
+  same across the gateway, feed-svc, and posts-core (the last of these
+  now reachable only through a thin wrapper,
+  `services/posts_core/app.py::create_posts_core_app`, that adds the
+  middleware on top of the unchanged monolith app). See
+  [`docs/stages/stage-05c-plumbing.md`](docs/stages/stage-05c-plumbing.md)
+  for why a client needs one entrypoint instead of a URL per service,
+  what service discovery is and the spectrum from this stage's fixed
+  env registry to real DNS/Consul/Kubernetes-backed discovery, why a
+  request crossing services is nearly undebuggable without a shared id
+  and how a propagated trace id fixes that, trace versus span, the
+  decision rules, and the known limits (a single-header trace, not full
+  OpenTelemetry spans/sampling/a collector/a visualization UI; the env
+  registry is not a real discovery system; no central log aggregation),
+  and
+  [`docs/stages/stage-05c-findings.md`](docs/stages/stage-05c-findings.md)
+  for one real `GET /feed` through the gateway followed end to end by
+  its trace id across all three services, a second request minting its
+  own different trace id, and a client-supplied `traceparent` reused
+  across every hop instead of being overwritten, with exact commands
+  and output (and an honest account of where this environment's log
+  output could, and couldn't, be captured live). Runs on the same
+  microservices profile as 05a/05b; see
+  `docs/stages/stage-05c-findings.md`'s "Setup" for the exact commands
+  used for its demo.
+- **Stage 05d, should you actually do this?** (current, Module 5
+  complete): the question 05a-05c never asked -- was splitting Feed out
+  the right call -- answered on Echo's own measured numbers. The same
+  fanned-out `GET /feed`, timed on both topologies (the stage-01
+  monolith with fan-out-on-write on, and the full microservices split),
+  came out roughly 3x slower on the split (1.95ms vs 5.64ms median,
+  warmed, loopback), and a working feed needs four pieces to run in the
+  monolith (`app`, `worker`, `db`, `redis`) versus seven in the split
+  (`gateway`, `posts-core`, `posts-core-relay`, `feed-svc`,
+  `feed-worker`, `redis`, `db`). See
+  [`docs/stages/stage-05d-tradeoffs.md`](docs/stages/stage-05d-tradeoffs.md)
+  for the honest case for the split (the fan-out/feed is the one piece
+  whose scaling needs genuinely diverge; Conway's law at larger
+  org scale), the case against on Echo's own numbers (every
+  cross-service call is a latency cost and a failure mode that forced
+  05b's breaker and 05c's gateway/tracing to exist; a single
+  transaction became a saga; more deployables and stores to monitor),
+  the course's synthesis (a well-scaled modular monolith -- stages 01
+  through 04e's whole toolkit -- is often the right permanent answer;
+  split only the specific piece whose scaling, deploy cadence, or team
+  ownership genuinely diverges, and only after the monolith has been
+  pushed to its limits), the decision rules, and the known limits
+  (one service split for teaching, not a real org; one laptop's
+  loopback numbers, not a guarantee of any absolute millisecond
+  elsewhere), and
+  [`docs/stages/stage-05d-findings.md`](docs/stages/stage-05d-findings.md)
+  for the full measured comparison -- the same feed working identically
+  on both topologies, the 100-request latency runs, and the
+  piece-by-piece operational surface count -- with exact commands and
+  output. No new code this stage; see
+  `docs/stages/stage-05d-findings.md`'s "Setup" for the exact commands
+  used to bring up both topologies for its demo.
 
+Module 5 (splitting the monolith into real services) is complete.
 Later stages aren't built yet; this README will grow a stage map entry
 as each one lands.
 
