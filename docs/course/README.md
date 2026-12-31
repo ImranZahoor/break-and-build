@@ -25,11 +25,12 @@ The pedagogy is the same every stage: build, load-test until it breaks, diagnose
 | 4e Sharding | [module-04e-sharding.md](module-04e-sharding.md) | `stage-04e-sharding` | [lesson](../stages/stage-04e-sharding.md) / [findings](../stages/stage-04e-findings.md) |
 | 5a Splitting out Feed | upcoming | `stage-05a-split` | [lesson](../stages/stage-05a-split.md) / [findings](../stages/stage-05a-findings.md) |
 | 5b Circuit breaker | upcoming | `stage-05b-circuit-breaker` | [lesson](../stages/stage-05b-circuit-breaker.md) / [findings](../stages/stage-05b-findings.md) |
+| 5c Finding each other and tracing | upcoming | `stage-05c-plumbing` | [lesson](../stages/stage-05c-plumbing.md) / [findings](../stages/stage-05c-findings.md) |
 | 6 Capstone and interview prep | upcoming | upcoming | upcoming |
 
 Module 4 (the data tier, stages 04a through 04e) is the core of the course.
 Module 5 (splitting the monolith into real services) is in progress,
-continuing with 05b.
+continuing with 05c.
 
 ## How each pluggable fix is gated
 

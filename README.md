@@ -313,7 +313,7 @@ uv run pytest -q
   monolith, unaffected by this profile's existence -- see
   `docs/stages/stage-05a-findings.md`'s "Setup" for the exact build/up
   commands used for its demo.
-- **Stage 05b, circuit breaker** (current): 05a's one new cross-service
+- **Stage 05b, circuit breaker**: 05a's one new cross-service
   call -- `GET /feed`'s hydrate request back into posts-core -- had no
   bound on how long it could take and nothing remembering whether it
   had been failing. This stage adds both: a client-side timeout
@@ -344,6 +344,41 @@ uv run pytest -q
   reset window passes, with exact commands and output. Runs on the same
   microservices profile as 05a; see
   `docs/stages/stage-05b-findings.md`'s "Setup" for the exact commands
+  used for its demo.
+- **Stage 05c, finding each other and tracing** (current): two more
+  basic questions a split raises -- how a client finds the right
+  service, and how to tell which log lines across which processes
+  belong to the same request -- answered with a tiny env-backed service
+  registry (`services/discovery.py::resolve`, mapping a logical service
+  name to its URL instead of every caller hardcoding one) and a
+  hand-rolled W3C-shaped distributed trace id
+  (`services/tracing.py::TraceMiddleware`/`current_trace_id`/
+  `propagation_header`) that the gateway mints or reuses from an
+  incoming `traceparent` header, logs, and forwards on every outbound
+  hop with a fresh span id, so one external request's trace id is the
+  same across the gateway, feed-svc, and posts-core (the last of these
+  now reachable only through a thin wrapper,
+  `services/posts_core/app.py::create_posts_core_app`, that adds the
+  middleware on top of the unchanged monolith app). See
+  [`docs/stages/stage-05c-plumbing.md`](docs/stages/stage-05c-plumbing.md)
+  for why a client needs one entrypoint instead of a URL per service,
+  what service discovery is and the spectrum from this stage's fixed
+  env registry to real DNS/Consul/Kubernetes-backed discovery, why a
+  request crossing services is nearly undebuggable without a shared id
+  and how a propagated trace id fixes that, trace versus span, the
+  decision rules, and the known limits (a single-header trace, not full
+  OpenTelemetry spans/sampling/a collector/a visualization UI; the env
+  registry is not a real discovery system; no central log aggregation),
+  and
+  [`docs/stages/stage-05c-findings.md`](docs/stages/stage-05c-findings.md)
+  for one real `GET /feed` through the gateway followed end to end by
+  its trace id across all three services, a second request minting its
+  own different trace id, and a client-supplied `traceparent` reused
+  across every hop instead of being overwritten, with exact commands
+  and output (and an honest account of where this environment's log
+  output could, and couldn't, be captured live). Runs on the same
+  microservices profile as 05a/05b; see
+  `docs/stages/stage-05c-findings.md`'s "Setup" for the exact commands
   used for its demo.
 
 Later stages aren't built yet; this README will grow a stage map entry
