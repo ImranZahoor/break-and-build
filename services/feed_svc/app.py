@@ -17,7 +17,12 @@ from fastapi import FastAPI, Header, HTTPException, Query, Request
 from redis.asyncio import Redis
 
 from echo.timeline import read_timeline
-from services.tracing import TraceMiddleware, current_trace_id, propagation_header
+from services.tracing import (
+    TraceMiddleware,
+    configure_logging,
+    current_trace_id,
+    propagation_header,
+)
 
 from .circuit import CircuitBreaker
 from .config import (
@@ -42,6 +47,7 @@ def get_breaker(request: Request) -> CircuitBreaker:
 
 
 def create_feed_app() -> FastAPI:
+    configure_logging()
     app = FastAPI(title="feed-svc")
     app.state.redis = Redis.from_url(REDIS_URL)
     app.state.http = httpx.AsyncClient(base_url=POSTS_CORE_URL)

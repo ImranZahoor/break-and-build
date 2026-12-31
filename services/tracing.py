@@ -14,12 +14,49 @@ No FastAPI app wiring lives here -- that is a separate task that installs
 import contextvars
 import logging
 import os
+import sys
 
 from starlette.middleware.base import BaseHTTPMiddleware
 
 TRACEPARENT_HEADER = "traceparent"
 
 logger = logging.getLogger(__name__)
+
+# Marks the StreamHandler configure_logging() attaches, so repeated calls
+# (one per app factory, plus any reload) can recognise their own handler
+# and not stack a second copy that double-logs every line.
+_TRACE_LOG_HANDLER_FLAG = "_echo_trace_log_handler"
+_LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s %(message)s"
+
+
+def configure_logging() -> None:
+    """Idempotently route trace logs to stdout at INFO.
+
+    TraceMiddleware logs via `logging.getLogger("services.tracing")`, which
+    under a bare `uvicorn ... --factory` process sits at effective level
+    WARNING with no handler on the root logger, so its INFO lines are
+    dropped before they reach stdout and `docker compose logs | grep
+    trace_id=` finds nothing. This attaches one StreamHandler(stdout) to
+    the root logger at INFO so those lines actually appear.
+
+    Uvicorn configures only its own `uvicorn`/`uvicorn.access`/
+    `uvicorn.error` loggers, not root, so a root handler coexists with it
+    and does not double-log uvicorn's access lines. Each service's app
+    factory calls this, and a factory can run more than once (reload,
+    tests), so the handler is tagged and only added when an equivalent one
+    is not already present.
+    """
+    root = logging.getLogger()
+    already_present = any(
+        getattr(handler, _TRACE_LOG_HANDLER_FLAG, False) for handler in root.handlers
+    )
+    if not already_present:
+        handler = logging.StreamHandler(sys.stdout)
+        handler.setFormatter(logging.Formatter(_LOG_FORMAT))
+        setattr(handler, _TRACE_LOG_HANDLER_FLAG, True)
+        root.addHandler(handler)
+    if root.level > logging.INFO or root.level == logging.NOTSET:
+        root.setLevel(logging.INFO)
 
 _trace_id_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "trace_id", default=None

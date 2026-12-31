@@ -26,7 +26,12 @@ from fastapi import Cookie, FastAPI, HTTPException, Request, Response
 
 from echo.sessions import SessionStore
 from services import discovery
-from services.tracing import TraceMiddleware, current_trace_id, propagation_header
+from services.tracing import (
+    TraceMiddleware,
+    configure_logging,
+    current_trace_id,
+    propagation_header,
+)
 
 from .config import build_session_store
 
@@ -62,6 +67,7 @@ def _target_base_url(path: str) -> str:
 
 
 def create_gateway_app() -> FastAPI:
+    configure_logging()
     app = FastAPI(title="gateway")
     app.state.http = httpx.AsyncClient()
     app.state.store = build_session_store()

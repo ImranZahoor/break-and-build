@@ -12,10 +12,11 @@ from fastapi import FastAPI
 
 from echo.main import create_app
 
-from services.tracing import TraceMiddleware
+from services.tracing import TraceMiddleware, configure_logging
 
 
 def create_posts_core_app() -> FastAPI:
+    configure_logging()
     app = create_app()
     app.add_middleware(TraceMiddleware, service="posts-core")
     return app
