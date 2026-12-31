@@ -45,7 +45,12 @@ discovery rather than hardcoding: a dict built once from two
 environment variables (`POSTS_CORE_URL`, `FEED_SVC_URL`), with
 `resolve("posts-core")` and `resolve("feed-svc")` as the one place
 other code asks "where is X" instead of importing the URL constant
-directly, and a `ValueError` for any name not in the registry.
+directly, and a `ValueError` for any name not in the registry. In this
+stage the gateway is what routes through `resolve()`, since it is the one
+service that fans out to both upstreams; feed-svc has a single upstream
+(posts-core, for hydration) and still reads it from its own config, so
+only the gateway is wired through the registry so far. Routing every
+inter-service lookup through one registry is the natural next step.
 
 That's one end of a real spectrum:
 
